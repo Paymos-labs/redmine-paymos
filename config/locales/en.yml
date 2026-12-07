@@ -1,0 +1,24 @@
+en:
+  project_module_paymos: "Paymos Crypto Payments"
+  permission_create_paymos_invoices: "Create Paymos payment invoices"
+
+  label_paymos_settings: "Paymos Gateway Settings"
+  label_paymos_api_key: "Payment API Key"
+  label_paymos_api_secret: "Payment API Secret"
+  label_paymos_project_id: "Paymos Project ID"
+  label_paymos_webhook_secret: "Webhook Signing Secret"
+  label_paymos_base_url: "API Base URL"
+  label_paymos_default_currency: "Default Invoice Currency"
+  label_paymos_webhook_endpoint: "Webhook Endpoint"
+
+  text_paymos_api_key_info: "Use a pk_test_... key for Sandbox or a pk_live_... key for Production."
+  text_paymos_api_secret_info: "Secret used to sign API requests with HMAC-SHA256. Stored in Redmine plugin settings."
+  text_paymos_project_id_info: "Paymos project identifier (for example, prj_...) used when creating invoices."
+  text_paymos_webhook_secret_info: "Webhook signing secret (whsec_...) used to verify the X-Webhook-Signature header."
+  text_paymos_base_url_info: "Single endpoint (https://api.paymos.io) for both Sandbox and Production keys."
+  text_paymos_default_currency_info: "Fiat (e.g. USD) or supported crypto currency code (e.g. USDT) used when no currency is specified (default: USD)."
+  text_paymos_webhook_endpoint_info: "Configure this URL in your Paymos Merchant Dashboard webhook settings."
+
+  error_paymos_invalid_amount: "Invoice amount must be a positive decimal string."
+  error_paymos_invalid_payment_url: "Paymos returned an invalid hosted checkout URL."
+  error_paymos_invoice_failed: "Could not create Paymos invoice: %{message}"

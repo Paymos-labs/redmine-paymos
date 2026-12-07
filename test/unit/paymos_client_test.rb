@@ -1,0 +1,833 @@
+# frozen_string_literal: true
+
+require 'erb'
+require 'json'
+require 'minitest/autorun'
+require 'rbconfig'
+require 'yaml'
+
+require_relative '../../lib/redmine_paymos'
+require_relative '../../lib/redmine_paymos/client'
+
+class PaymosClientTest < Minitest::Test
+  PLUGIN_ROOT = File.expand_path('../..', __dir__)
+
+  def test_post_signing_conformance_vector
+    body = '{"amount":"10.00"}'
+    body_sha256 = RedminePaymos::Client.body_hash(body)
+    assert_equal 'e9eb495accbce2a0e95bbe079b9f9e42ccae20371c1516e3ed3036d2a787cf53', body_sha256
+
+    sts = RedminePaymos::Client.string_to_sign('1700000000', 'POST', '/v1/invoices', '', body)
+    signature = RedminePaymos::Client.sign('sk_test_secret', sts)
+    authorization = RedminePaymos::Client.authorization(
+      'pk_test_key',
+      'sk_test_secret',
+      '1700000000',
+      'POST',
+      '/v1/invoices',
+      '',
+      body
+    )
+
+    assert_equal 'AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=', signature
+    assert_equal 'HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=', authorization
+  end
+
+  def test_post_empty_body_signing_conformance_vector
+    assert_equal '', RedminePaymos::Client.body_hash('')
+    assert_equal '', RedminePaymos::Client.body_hash(nil)
+
+    sts = RedminePaymos::Client.string_to_sign(
+      '1700000000',
+      'POST',
+      '/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel',
+      '',
+      ''
+    )
+    assert sts.end_with?("\n"), 'empty body must sign a trailing newline with empty body_hash'
+    refute_includes sts, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+    signature = RedminePaymos::Client.sign('sk_test_secret', sts)
+    authorization = RedminePaymos::Client.authorization(
+      'pk_test_key',
+      'sk_test_secret',
+      '1700000000',
+      'POST',
+      '/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel',
+      '',
+      ''
+    )
+
+    assert_equal '3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=', signature
+    assert_equal 'HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=', authorization
+  end
+
+  def test_get_query_signing_conformance_vector
+    query = RedminePaymos::Client.build_query(
+      status: %w[paid_over paid],
+      project_id: 'prj/a',
+      limit: 50
+    )
+    assert_equal '?limit=50&project_id=prj%2Fa&status=paid&status=paid_over', query
+
+    sts = RedminePaymos::Client.string_to_sign('1700000000', 'GET', '/v1/invoices', query, '')
+    signature = RedminePaymos::Client.sign('sk_test_secret', sts)
+    assert_equal 'O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=', signature
+  end
+
+  def test_webhook_conformance_vector_and_dual_v1_rotation
+    secret = 'whsec_test_secret'
+    raw_body = '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}'
+    expected_sig = '8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b'
+    dual_header = "t=1700000000,v1=#{'f' * 64},v1=#{expected_sig}"
+
+    generated = RedminePaymos::Client.sign_webhook(
+      raw_body: raw_body,
+      timestamp: 1_700_000_000,
+      secret: secret
+    )
+    assert_equal "t=1700000000,v1=#{expected_sig}", generated
+
+    assert RedminePaymos::Client.verify_webhook(
+      raw_body: raw_body,
+      signature_header: dual_header,
+      secret: secret,
+      tolerance: 300,
+      now: 1_700_000_000
+    )
+
+    # Uppercase hex v1 must also verify
+    assert RedminePaymos::Client.verify_webhook(
+      raw_body: raw_body,
+      signature_header: "t=1700000000,v1=#{expected_sig.upcase}",
+      secret: secret,
+      tolerance: 300,
+      now: 1_700_000_000
+    )
+  end
+
+  def test_webhook_replay_window_and_tampering
+    secret = 'whsec_test_secret'
+    raw_body = '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}'
+    header = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: 1_700_000_000, secret: secret)
+
+    # Exact 300s boundaries succeed
+    assert RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: header, secret: secret, now: 1_700_000_300)
+    assert RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: header, secret: secret, now: 1_699_999_700)
+
+    # Beyond 300s stale or future fails
+    refute RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: header, secret: secret, now: 1_700_000_301)
+    assert_raises(RedminePaymos::TimestampSkewError) do
+      RedminePaymos::Client.verify_webhook!(raw_body: raw_body, signature_header: header, secret: secret, now: 1_700_000_301)
+    end
+    assert_raises(RedminePaymos::TimestampSkewError) do
+      RedminePaymos::Client.verify_webhook!(raw_body: raw_body, signature_header: header, secret: secret, now: 1_699_999_699)
+    end
+
+    # Tampered payload, wrong secret, malformed headers fail
+    refute RedminePaymos::Client.verify_webhook(raw_body: "#{raw_body} ", signature_header: header, secret: secret, now: 1_700_000_000)
+    refute RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: header, secret: 'whsec_wrong', now: 1_700_000_000)
+    refute RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: '', secret: secret, now: 1_700_000_000)
+    refute RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: 't=1700000000,t=1700000000,v1=abc', secret: secret, now: 1_700_000_000)
+    refute RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: 't=notanumber,v1=abc', secret: secret, now: 1_700_000_000)
+    refute RedminePaymos::Client.verify_webhook(raw_body: raw_body, signature_header: 't=1700000000', secret: secret, now: 1_700_000_000)
+  end
+
+  def test_fallback_constant_time_compare
+    assert RedminePaymos::Client.fallback_secure_compare('abcdef0123', 'abcdef0123')
+    refute RedminePaymos::Client.fallback_secure_compare('abcdef0123', 'abcdef0124')
+    refute RedminePaymos::Client.fallback_secure_compare('short', 'longer')
+  end
+
+  def test_cancel_invoice_reason_validation_and_request
+    captured = nil
+    transport = lambda do |method, url, headers, body, _timeout|
+      captured = { method: method, url: url, headers: headers, body: body }
+      RedminePaymos::Response.new(
+        status: 200,
+        body: JSON.generate({ 'invoice_id' => 'inv_1', 'status' => 'cancelled' })
+      )
+    end
+
+    client = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      transport: transport,
+      clock: -> { 1_700_000_000 }
+    )
+
+    ['', '   ', nil, 123, 'a' * 501].each do |invalid_reason|
+      assert_raises(ArgumentError) { client.cancel_invoice('inv_1', reason: invalid_reason) }
+    end
+
+    # 1-char reason and 500-char reason are valid
+    res_min = client.cancel_invoice('inv_1', reason: 'x')
+    assert_equal 'cancelled', res_min['status']
+    assert_equal 'POST', captured[:method]
+    assert_equal 'https://api.paymos.io/v1/invoices/inv_1/cancel', captured[:url]
+    assert_equal '{"reason":"x"}', captured[:body]
+    assert_equal '1700000000', captured[:headers]['X-Request-Timestamp']
+    assert captured[:headers]['Authorization'].start_with?('HMAC-SHA256 pk_test_key:')
+
+    res_max = client.cancel_invoice('inv_1', reason: 'r' * 500)
+    assert_equal 'cancelled', res_max['status']
+  end
+
+  def test_create_get_list_invoice_and_create_refund_mocked_http
+    requests = []
+    transport = lambda do |method, url, headers, body, _timeout|
+      requests << { method: method, url: url, headers: headers, body: body }
+      case [method, URI(url).path]
+      when ['POST', '/v1/invoices']
+        RedminePaymos::Response.new(
+          status: 201,
+          body: JSON.generate({
+            'invoice_id' => 'inv_prod_1',
+            'project_id' => 'prj_1',
+            'status' => 'awaiting_client',
+            'is_final' => false,
+            'is_test' => true,
+            'payment_url' => 'https://pay.paymos.io/i/inv_prod_1',
+            'order' => { 'external_id' => 'order-1', 'amount' => '47.00', 'currency' => 'USD' }
+          })
+        )
+      when ['GET', '/v1/invoices/inv_prod_1']
+        RedminePaymos::Response.new(
+          status: 200,
+          body: JSON.generate({ 'invoice_id' => 'inv_prod_1', 'status' => 'paid' })
+        )
+      when ['GET', '/v1/invoices']
+        RedminePaymos::Response.new(
+          status: 200,
+          body: JSON.generate({ 'items' => [{ 'invoice_id' => 'inv_prod_1' }], 'next_cursor' => nil })
+        )
+      when ['POST', '/v1/refunds']
+        RedminePaymos::Response.new(
+          status: 201,
+          body: JSON.generate({
+            'withdrawal_id' => 'wdr_1',
+            'invoice_id' => 'inv_prod_1',
+            'mode' => 'full',
+            'status' => 'pending'
+          })
+        )
+      else
+        raise "Unexpected request: #{method} #{url}"
+      end
+    end
+
+    client = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      project_id: 'prj_1',
+      transport: transport,
+      clock: -> { 1_700_000_000 }
+    )
+
+    invoice = client.create_invoice(
+      amount: '47.00',
+      currency: 'USD',
+      external_order_id: 'order-1',
+      products: [{ title: 'Studio Pro', description: 'One-month access', quantity: 2, unit_amount: '24.50' }]
+    )
+    assert_equal 'inv_prod_1', invoice['invoice_id']
+    assert_equal 'https://pay.paymos.io/i/inv_prod_1', invoice['payment_url']
+    assert_equal 'https://api.paymos.io/v1/invoices', requests[0][:url]
+    assert_equal "paymos-redmine/#{RedminePaymos::VERSION}", requests[0][:headers]['User-Agent']
+
+    fetched = client.get_invoice('inv_prod_1')
+    assert_equal 'paid', fetched['status']
+
+    list = client.list_invoices(limit: 50, project_id: 'prj/a', status: %w[paid_over paid])
+    assert_equal 1, list['items'].length
+    assert_equal 'https://api.paymos.io/v1/invoices?limit=50&project_id=prj%2Fa&status=paid&status=paid_over', requests[2][:url]
+    assert_equal 'HMAC-SHA256 pk_test_key:O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=', requests[2][:headers]['Authorization']
+
+    refund = client.create_refund(invoice_id: 'inv_prod_1', mode: 'full', external_order_id: 'refund-1')
+    assert_equal 'wdr_1', refund['withdrawal_id']
+    assert_equal 'https://api.paymos.io/v1/refunds', requests[3][:url]
+
+    assert_raises(ArgumentError) do
+      client.create_refund(invoice_id: 'inv_prod_1', mode: 'partial', external_order_id: 'refund-2')
+    end
+  end
+
+  def test_rfc7807_problem_details_errors
+    flat_body = JSON.generate({
+      'type' => 'about:blank',
+      'title' => 'Conflict',
+      'status' => 409,
+      'detail' => 'Conflict.',
+      'code' => 'conflict',
+      'field' => 'client_request_id'
+    })
+    flat_client = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      transport: ->(*_) { RedminePaymos::Response.new(status: 409, body: flat_body) }
+    )
+
+    conflict = assert_raises(RedminePaymos::ConflictError) do
+      flat_client.create_invoice(project_id: 'prj_1', amount: '10.00', currency: 'USD', external_order_id: 'dup-1')
+    end
+    assert_equal 409, conflict.status
+    assert_equal 'conflict', conflict.code
+    assert_equal 'client_request_id', conflict.field
+    assert_equal 'Conflict.', conflict.detail
+    assert_equal 'about:blank', conflict.type
+
+    multi_body = JSON.generate({
+      'type' => 'about:blank',
+      'title' => 'Bad Request',
+      'status' => 400,
+      'detail' => 'Validation failed.',
+      'code' => 'validation_failed',
+      'errors' => [
+        { 'code' => 'field_required', 'field' => 'address', 'message' => 'Required.' }
+      ]
+    })
+    multi_client = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      transport: ->(*_) { RedminePaymos::Response.new(status: 400, body: multi_body) }
+    )
+
+    validation = assert_raises(RedminePaymos::ValidationError) do
+      multi_client.create_invoice(project_id: 'prj_1', amount: '10.00', currency: 'USD', external_order_id: 'bad-1')
+    end
+    assert_equal 400, validation.status
+    assert_equal 'validation_failed', validation.code
+    assert_equal 1, validation.errors.length
+    assert_equal 'field_required', validation.errors[0]['code']
+    assert_equal 'address', validation.errors[0]['field']
+
+    assert_kind_of RedminePaymos::AuthenticationError, RedminePaymos.api_error(403, '{}')
+    assert_kind_of RedminePaymos::PermissionError, RedminePaymos.api_error(403, '{}')
+    assert_kind_of RedminePaymos::NotFoundError, RedminePaymos.api_error(404, '{}')
+    assert_kind_of RedminePaymos::RateLimitError, RedminePaymos.api_error(429, '{}')
+    assert_kind_of RedminePaymos::ServerError, RedminePaymos.api_error(503, '{}')
+    assert_kind_of RedminePaymos::UnavailableError, RedminePaymos.api_error(503, '{}')
+  end
+
+  def test_base_url_validation
+    assert_raises(RedminePaymos::ConfigurationError) do
+      RedminePaymos::Client.new(api_key: 'pk_test_key', api_secret: 'sk_test_secret', base_url: 'http://api.paymos.io')
+    end
+    assert_raises(RedminePaymos::ConfigurationError) do
+      RedminePaymos::Client.new(api_key: 'pk_test_key', api_secret: 'sk_test_secret', base_url: 'https://api.paymos.io/v1')
+    end
+
+    loopback = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      base_url: 'http://127.0.0.1:4567'
+    )
+    assert_equal 'http://127.0.0.1:4567', loopback.base_url
+
+    ipv6_loopback = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      base_url: 'http://[::1]:4567'
+    )
+    assert_equal 'http://[::1]:4567', ipv6_loopback.base_url
+
+    ipv6_default_port = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      base_url: 'http://[::1]'
+    )
+    assert_equal 'http://[::1]', ipv6_default_port.base_url
+  end
+
+  def test_create_invoice_omits_network_for_fiat_and_emits_for_crypto
+    requests = []
+    transport = lambda do |method, url, headers, body, _timeout|
+      requests << { method: method, url: url, headers: headers, body: body }
+      RedminePaymos::Response.new(
+        status: 201,
+        body: JSON.generate({
+          'invoice_id' => 'inv_net_1',
+          'status' => 'awaiting_client',
+          'payment_url' => 'https://pay.paymos.io/i/inv_net_1'
+        })
+      )
+    end
+
+    client = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      project_id: 'prj_1',
+      transport: transport,
+      clock: -> { 1_700_000_000 }
+    )
+
+    # Fiat USD must omit network even when caller supplies one
+    client.create_invoice(amount: '49.50', currency: 'USD', external_order_id: 'fiat-1', network: 'TRC20')
+    fiat_wire = JSON.parse(requests[0][:body])
+    assert_equal 'USD', fiat_wire['currency']
+    refute fiat_wire.key?('network'), 'fiat invoice wire payload must omit network'
+
+    # Fiat EUR with whitespace network also omits network
+    client.create_invoice(amount: '20.00', currency: 'eur', external_order_id: 'fiat-2', network: '   ')
+    eur_wire = JSON.parse(requests[1][:body])
+    assert_equal 'EUR', eur_wire['currency']
+    refute eur_wire.key?('network'), 'fiat invoice with blank network must omit network'
+
+    # Supported crypto asset USDT + lowercase trc20 emits uppercase TRC20
+    client.create_invoice(amount: '49.50', currency: 'usdt', external_order_id: 'crypto-1', network: 'trc20')
+    usdt_wire = JSON.parse(requests[2][:body])
+    assert_equal 'USDT', usdt_wire['currency']
+    assert_equal 'TRC20', usdt_wire['network']
+
+    # Supported crypto asset XAUT + erc20 emits ERC20
+    client.create_invoice(amount: '0.10', currency: 'XAUT', external_order_id: 'crypto-2', network: 'erc20')
+    xaut_wire = JSON.parse(requests[3][:body])
+    assert_equal 'XAUT', xaut_wire['currency']
+    assert_equal 'ERC20', xaut_wire['network']
+
+    # Crypto asset with blank network omits network
+    client.create_invoice(amount: '15.00', currency: 'USDC', external_order_id: 'crypto-3', network: '   ')
+    usdc_wire = JSON.parse(requests[4][:body])
+    assert_equal 'USDC', usdc_wire['currency']
+    refute usdc_wire.key?('network'), 'blank network must be omitted even for crypto invoices'
+
+    # Controller also drops network for fiat and preserves normalized network for crypto
+    ensure_controllers_loaded!
+    controller_calls = []
+    fake_client = Object.new
+    fake_client.define_singleton_method(:create_invoice) do |**kwargs|
+      controller_calls << kwargs
+      { 'invoice_id' => 'inv_ctrl_net', 'payment_url' => 'https://pay.paymos.io/i/inv_ctrl_net' }
+    end
+
+    fiat_ctrl = PaymosInvoicesController.new
+    fiat_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+    fiat_ctrl.params = { amount: '10.00', currency: 'USD', network: 'TRC20', external_order_id: 'ctrl-fiat' }
+    fiat_ctrl.format_mode = :json
+    fiat_ctrl.define_singleton_method(:build_client) { fake_client }
+    fiat_ctrl.create
+    assert_nil controller_calls[0][:network]
+
+    crypto_ctrl = PaymosInvoicesController.new
+    crypto_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+    crypto_ctrl.params = { amount: '10.00', currency: 'usdt', network: 'trc20', external_order_id: 'ctrl-crypto' }
+    crypto_ctrl.format_mode = :json
+    crypto_ctrl.define_singleton_method(:build_client) { fake_client }
+    crypto_ctrl.create
+    assert_equal 'USDT', controller_calls[1][:currency]
+    assert_equal 'TRC20', controller_calls[1][:network]
+  end
+
+  def test_default_transport_passes_unbracketed_ipv6_hostname_to_net_http_start
+    captured = nil
+    fake_response = Struct.new(:code, :body, :to_hash).new(
+      '200',
+      '{"invoice_id":"inv_v6","status":"paid"}',
+      { 'content-type' => ['application/json'] }
+    )
+    fake_http = Object.new
+    fake_http.define_singleton_method(:request) { |_req| fake_response }
+
+    net_http_singleton = Net::HTTP.singleton_class
+    net_http_singleton.alias_method(:__paymos_orig_start, :start)
+    net_http_singleton.remove_method(:start)
+    net_http_singleton.define_method(:start) do |host, port, **opts, &block|
+      captured = { host: host, port: port, opts: opts }
+      block.call(fake_http)
+    end
+
+    begin
+      client = RedminePaymos::Client.new(
+        api_key: 'pk_test_key',
+        api_secret: 'sk_test_secret',
+        base_url: 'http://[::1]:4567',
+        clock: -> { 1_700_000_000 }
+      )
+      result = client.get_invoice('inv_v6')
+      assert_equal 'inv_v6', result['invoice_id']
+      refute_nil captured
+      assert_equal '::1', captured[:host]
+      refute_equal '[::1]', captured[:host]
+      assert_equal 4567, captured[:port]
+      assert_equal false, captured[:opts][:use_ssl]
+    ensure
+      net_http_singleton.remove_method(:start)
+      net_http_singleton.alias_method(:start, :__paymos_orig_start)
+      net_http_singleton.remove_method(:__paymos_orig_start)
+    end
+  end
+
+  def test_zeitwerk_autoload_and_reload_compliance
+    script = <<~'RUBY'
+      root = ARGV.fetch(0)
+      require File.join(root, 'lib/redmine_paymos.rb')
+
+      expected_errors = %i[
+        Error ConfigurationError SignatureMismatchError TimestampSkewError ApiError
+        ValidationError AuthenticationError PermissionError NotFoundError ConflictError
+        GoneError RateLimitError ServerError UnavailableError
+      ]
+      raise 'VERSION missing' unless RedminePaymos::VERSION == '1.0.0'
+      raise 'DEFAULT_BASE_URL missing' unless RedminePaymos::DEFAULT_BASE_URL == 'https://api.paymos.io'
+      raise 'Response missing' unless defined?(RedminePaymos::Response)
+      expected_errors.each do |name|
+        raise "Missing error class: #{name}" unless RedminePaymos.const_defined?(name, false)
+      end
+      raise 'Client must not be loaded by lib/redmine_paymos.rb alone' if RedminePaymos.const_defined?(:Client, false)
+
+      before_constants = RedminePaymos.constants(false).sort
+      require File.join(root, 'lib/redmine_paymos/client.rb')
+      after_constants = RedminePaymos.constants(false).sort
+      added = after_constants - before_constants
+      raise "client.rb defined non-matching constants: #{added.inspect}" unless added == [:Client]
+
+      # Simulate Zeitwerk reload in development mode
+      Object.send(:remove_const, :RedminePaymos)
+      load File.join(root, 'lib/redmine_paymos.rb')
+      load File.join(root, 'lib/redmine_paymos/client.rb')
+      raise 'Reload failed for VERSION' unless RedminePaymos::VERSION == '1.0.0'
+      raise 'Reload failed for Client' unless RedminePaymos::Client::DEFAULT_BASE_URL == 'https://api.paymos.io'
+
+      # Simulate init.rb under Rails.autoloaders (must not require_relative lib files)
+      rails_stub = Module.new do
+        def self.autoloaders = Object.new
+      end
+      Object.const_set(:Rails, rails_stub)
+      registered = {}
+      redmine_mod = Module.new
+      plugin_cls = Class.new do
+        define_singleton_method(:register) do |id, &blk|
+          dsl = Object.new
+          data = {}
+          %i[name author description version url author_url requires_redmine settings].each do |m|
+            dsl.define_singleton_method(m) { |val| data[m] = val }
+          end
+          dsl.define_singleton_method(:project_module) { |_m, &_b| nil }
+          dsl.instance_eval(&blk)
+          registered[id] = data
+        end
+      end
+      redmine_mod.const_set(:Plugin, plugin_cls)
+      Object.const_set(:Redmine, redmine_mod)
+
+      require_calls = []
+      kernel_mod = Module.new do
+        define_method(:require_relative) do |path|
+          require_calls << path
+          super(path)
+        end
+      end
+      Object.prepend(kernel_mod)
+      load File.join(root, 'init.rb')
+      raise "init.rb called require_relative under Rails.autoloaders: #{require_calls.inspect}" unless require_calls.empty?
+      raise 'init.rb version mismatch' unless registered.dig(:redmine_paymos, :version) == '1.0.0'
+
+      puts 'ZEITWERK_OK'
+    RUBY
+
+    output = IO.popen([RbConfig.ruby, '-e', script, PLUGIN_ROOT], err: %i[child out], &:read)
+    assert $?.success?, "Zeitwerk simulation failed:\n#{output}"
+    assert_includes output, 'ZEITWERK_OK'
+  end
+
+  def test_webhook_fail_closed_for_empty_whitespace_and_nil_secrets
+    ensure_controllers_loaded!
+
+    now = Time.now.to_i
+    raw_body = '{"event_id":"evt_fail_closed","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    header = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now, secret: 'whsec_test_secret')
+
+    ['', '   ', nil].each do |bad_secret|
+      assert_raises(ArgumentError) do
+        RedminePaymos::Client.verify_webhook(
+          raw_body: raw_body,
+          signature_header: header,
+          secret: bad_secret,
+          now: now
+        )
+      end
+      assert_raises(ArgumentError) do
+        RedminePaymos::Client.verify_webhook!(
+          raw_body: raw_body,
+          signature_header: header,
+          secret: bad_secret,
+          now: now
+        )
+      end
+
+      Setting.plugin_redmine_paymos = { 'webhook_secret' => bad_secret }
+      Redmine::Hook.calls.clear
+      ctrl = PaymosWebhooksController.new
+      ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => header })
+      ctrl.receive
+      assert_equal :unauthorized, ctrl.rendered[:status]
+      assert_empty Redmine::Hook.calls
+    end
+  end
+
+  def test_init_rb_plugin_metadata_routes_locale_and_settings_template
+    registered = {}
+
+    plugin_dsl = Class.new do
+      attr_reader :data
+
+      def initialize(id)
+        @data = { id: id, modules: {} }
+      end
+
+      def name(val) = @data[:name] = val
+      def author(val) = @data[:author] = val
+      def description(val) = @data[:description] = val
+      def version(val) = @data[:version] = val
+      def url(val) = @data[:url] = val
+      def author_url(val) = @data[:author_url] = val
+      def requires_redmine(opts) = @data[:requires_redmine] = opts
+      def settings(opts) = @data[:settings] = opts
+
+      def project_module(mod_name, &block)
+        perms = {}
+        mod_dsl = Object.new
+        mod_dsl.define_singleton_method(:permission) do |perm_name, actions, opts = {}|
+          perms[perm_name] = { actions: actions, opts: opts }
+        end
+        mod_dsl.instance_eval(&block)
+        @data[:modules][mod_name] = perms
+      end
+    end
+
+    redmine_mod = Module.new
+    plugin_cls = Class.new do
+      define_singleton_method(:register) do |id, &block|
+        dsl = plugin_dsl.new(id)
+        dsl.instance_eval(&block)
+        registered[id] = dsl.data
+      end
+    end
+    redmine_mod.const_set(:Plugin, plugin_cls)
+
+    sandbox = Module.new
+    sandbox.const_set(:Redmine, redmine_mod)
+    sandbox.module_eval(File.read(File.join(PLUGIN_ROOT, 'init.rb')), File.join(PLUGIN_ROOT, 'init.rb'))
+
+    meta = registered[:redmine_paymos]
+    refute_nil meta
+    assert_equal 'Paymos Crypto Payments', meta[:name]
+    assert_equal 'Paymos Labs', meta[:author]
+    assert_equal '1.0.0', meta[:version]
+    assert_equal 'https://paymos.io', meta[:url]
+    assert_equal 'https://paymos.io', meta[:author_url]
+    assert_equal({ version_or_higher: '5.0.0' }, meta[:requires_redmine])
+    assert_equal 'settings/paymos_settings', meta[:settings][:partial]
+    defaults = meta[:settings][:default]
+    assert_equal 'https://api.paymos.io', defaults['base_url']
+    assert_equal 'USD', defaults['default_currency']
+    %w[api_key api_secret project_id webhook_secret base_url default_currency].each do |key|
+      assert defaults.key?(key), "missing default setting key: #{key}"
+    end
+    assert_equal({ paymos_invoices: [:create] }, meta[:modules][:paymos][:create_paymos_invoices][:actions])
+
+    # Validate routes.rb DSL declarations
+    routes = []
+    route_dsl = Object.new
+    route_dsl.define_singleton_method(:post) { |path, to:, as: nil| routes << { path: path, to: to, as: as } }
+    route_dsl.instance_eval(File.read(File.join(PLUGIN_ROOT, 'config/routes.rb')))
+    assert_equal(
+      [
+        { path: 'paymos/webhook', to: 'paymos_webhooks#receive', as: 'paymos_webhook' },
+        { path: 'projects/:project_id/paymos/invoices', to: 'paymos_invoices#create', as: 'project_paymos_invoices' }
+      ],
+      routes
+    )
+
+    # Validate locale YAML and ERB compilation
+    locale = YAML.safe_load_file(File.join(PLUGIN_ROOT, 'config/locales/en.yml'))
+    assert_equal 'Paymos Crypto Payments', locale.dig('en', 'project_module_paymos')
+    refute locale.fetch('en').key?('error_paymos_not_configured'), 'unused locale key should not remain'
+    refute_includes locale.dig('en', 'text_paymos_default_currency_info'), 'Three-letter'
+    erb_src = ERB.new(File.read(File.join(PLUGIN_ROOT, 'app/views/settings/_paymos_settings.html.erb'))).src
+    RubyVM::InstructionSequence.compile(erb_src)
+  end
+
+  def test_webhook_and_invoice_controllers_behavior
+    ensure_controllers_loaded!
+
+    secret = 'whsec_test_secret'
+    now = Time.now.to_i
+    raw_body = '{"event_id":"evt_live_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    valid_sig = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now, secret: secret)
+
+    Setting.plugin_redmine_paymos = {
+      'api_key' => 'pk_test_key',
+      'api_secret' => 'sk_test_secret',
+      'project_id' => 'prj_1',
+      'webhook_secret' => secret,
+      'base_url' => 'https://api.paymos.io',
+      'default_currency' => 'USD'
+    }
+    Redmine::Hook.calls.clear
+
+    # Valid webhook request
+    hook_ctrl = PaymosWebhooksController.new
+    hook_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => valid_sig })
+    hook_ctrl.receive
+    assert_equal :ok, hook_ctrl.rendered[:status]
+    assert_equal true, hook_ctrl.rendered[:json][:received]
+    assert_equal 'evt_live_1', hook_ctrl.rendered[:json][:event_id]
+    assert_equal 1, Redmine::Hook.calls.length
+    assert_equal :paymos_webhook_received, Redmine::Hook.calls[0][:hook]
+
+    # Strict X-Webhook-Signature header only: missing header must return 401
+    missing_ctrl = PaymosWebhooksController.new
+    missing_ctrl.request = StubRequest.new(raw_body, { 'X-Signature' => valid_sig })
+    missing_ctrl.receive
+    assert_equal :unauthorized, missing_ctrl.rendered[:status]
+
+    # Signed invalid JSON returns 400
+    bad_json = '{not-json'
+    bad_json_sig = RedminePaymos::Client.sign_webhook(raw_body: bad_json, timestamp: now, secret: secret)
+    bad_json_ctrl = PaymosWebhooksController.new
+    bad_json_ctrl.request = StubRequest.new(bad_json, { 'X-Webhook-Signature' => bad_json_sig })
+    bad_json_ctrl.receive
+    assert_equal :bad_request, bad_json_ctrl.rendered[:status]
+
+    # Verify CSRF and login skips apply only to :receive
+    assert PaymosWebhooksController.skipped_actions.any? { |s| s[:filter] == :verify_authenticity_token && s[:opts][:only] == [:receive] }
+    assert PaymosWebhooksController.skipped_actions.any? { |s| s[:filter] == :check_if_login_required && s[:opts][:only] == [:receive] }
+
+    # Authenticated invoice creation (HTML redirect + JSON response)
+    assert_includes PaymosInvoicesController.before_actions, :find_project_by_project_id
+    assert_includes PaymosInvoicesController.before_actions, :authorize
+
+    fake_client = Object.new
+    fake_client.define_singleton_method(:create_invoice) do |**kwargs|
+      {
+        'invoice_id' => 'inv_ctrl_1',
+        'status' => 'awaiting_client',
+        'payment_url' => 'https://pay.paymos.io/i/inv_ctrl_1',
+        'order' => { 'amount' => kwargs[:amount], 'currency' => kwargs[:currency] }
+      }
+    end
+
+    html_ctrl = PaymosInvoicesController.new
+    html_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+    html_ctrl.params = { amount: '25.00', currency: 'usd' }
+    html_ctrl.format_mode = :html
+    html_ctrl.define_singleton_method(:build_client) { fake_client }
+    html_ctrl.create
+    assert_equal 'https://pay.paymos.io/i/inv_ctrl_1', html_ctrl.redirected[:url]
+    assert_equal true, html_ctrl.redirected[:opts][:allow_other_host]
+
+    json_ctrl = PaymosInvoicesController.new
+    json_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+    json_ctrl.params = { amount: '25.00', external_order_id: 'rm-101' }
+    json_ctrl.format_mode = :json
+    json_ctrl.define_singleton_method(:build_client) { fake_client }
+    json_ctrl.create
+    assert_equal :created, json_ctrl.rendered[:status]
+    assert_equal 'inv_ctrl_1', json_ctrl.rendered[:json]['invoice_id']
+
+    bad_amount_ctrl = PaymosInvoicesController.new
+    bad_amount_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+    bad_amount_ctrl.params = { amount: '0.00' }
+    bad_amount_ctrl.format_mode = :json
+    bad_amount_ctrl.create
+    assert_equal :unprocessable_entity, bad_amount_ctrl.rendered[:status]
+
+    # Ensure ApplicationController#render_error(arg) is NOT shadowed by PaymosInvoicesController
+    assert_equal ApplicationController, PaymosInvoicesController.instance_method(:render_error).owner
+    core_arg = { status: 403, message: :notice_not_authorized }
+    bad_amount_ctrl.render_error(core_arg)
+    assert_equal core_arg, bad_amount_ctrl.core_render_error_arg
+  end
+
+  private
+
+  StubRequest = Struct.new(:raw_post, :headers)
+
+  def ensure_controllers_loaded!
+    ensure_controller_stubs!
+    require File.join(PLUGIN_ROOT, 'app/controllers/paymos_webhooks_controller.rb')
+    require File.join(PLUGIN_ROOT, 'app/controllers/paymos_invoices_controller.rb')
+  end
+
+  def ensure_controller_stubs!
+    unless defined?(::ApplicationController)
+      Object.const_set(:ApplicationController, Class.new do
+        attr_accessor :request, :params, :format_mode
+        attr_reader :rendered, :redirected, :flash, :core_render_error_arg
+
+        def self.skipped_actions
+          @skipped_actions ||= []
+        end
+
+        def self.before_actions
+          @before_actions ||= []
+        end
+
+        def self.skip_before_action(filter, **opts)
+          skipped_actions << { filter: filter, opts: opts }
+        end
+
+        def self.before_action(filter, **_opts)
+          before_actions << filter
+        end
+
+        def self.accept_api_auth(*_actions); end
+
+        def initialize
+          @flash = {}
+          @params = {}
+          @format_mode = :json
+        end
+
+        def render(**opts)
+          @rendered = opts
+        end
+
+        def render_error(arg)
+          @core_render_error_arg = arg
+        end
+
+        def redirect_to(url, **opts)
+          @redirected = { url: url, opts: opts }
+        end
+
+        def project_path(project)
+          "/projects/#{project.identifier}"
+        end
+
+        def respond_to
+          responder = Object.new
+          mode = @format_mode
+          responder.define_singleton_method(:json) { |&blk| blk.call if mode == :json }
+          responder.define_singleton_method(:html) { |&blk| blk.call if mode == :html }
+          yield responder
+        end
+      end)
+    end
+
+    unless defined?(::Setting)
+      Object.const_set(:Setting, Class.new do
+        class << self
+          attr_accessor :plugin_redmine_paymos
+        end
+      end)
+    end
+
+    unless defined?(::Redmine)
+      Object.const_set(:Redmine, Module.new)
+    end
+
+    return if defined?(::Redmine::Hook)
+
+    ::Redmine.const_set(:Hook, Class.new do
+      def self.calls
+        @calls ||= []
+      end
+
+      def self.call_hook(hook, context = {})
+        calls << { hook: hook, context: context }
+      end
+    end)
+  end
+end

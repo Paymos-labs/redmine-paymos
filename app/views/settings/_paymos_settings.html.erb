@@ -1,0 +1,45 @@
+<fieldset class="box tabular">
+  <legend><%= l(:label_paymos_settings) %></legend>
+
+  <p>
+    <label for="settings_api_key"><%= l(:label_paymos_api_key) %></label>
+    <%= text_field_tag 'settings[api_key]', settings['api_key'], size: 60, placeholder: 'pk_test_... or pk_live_...' %>
+    <em class="info"><%= l(:text_paymos_api_key_info) %></em>
+  </p>
+
+  <p>
+    <label for="settings_api_secret"><%= l(:label_paymos_api_secret) %></label>
+    <%= password_field_tag 'settings[api_secret]', settings['api_secret'], size: 60, autocomplete: 'new-password' %>
+    <em class="info"><%= l(:text_paymos_api_secret_info) %></em>
+  </p>
+
+  <p>
+    <label for="settings_project_id"><%= l(:label_paymos_project_id) %></label>
+    <%= text_field_tag 'settings[project_id]', settings['project_id'], size: 40, placeholder: 'prj_...' %>
+    <em class="info"><%= l(:text_paymos_project_id_info) %></em>
+  </p>
+
+  <p>
+    <label for="settings_webhook_secret"><%= l(:label_paymos_webhook_secret) %></label>
+    <%= password_field_tag 'settings[webhook_secret]', settings['webhook_secret'], size: 60, autocomplete: 'new-password' %>
+    <em class="info"><%= l(:text_paymos_webhook_secret_info) %></em>
+  </p>
+
+  <p>
+    <label for="settings_base_url"><%= l(:label_paymos_base_url) %></label>
+    <%= text_field_tag 'settings[base_url]', settings['base_url'].to_s.empty? ? 'https://api.paymos.io' : settings['base_url'], size: 50 %>
+    <em class="info"><%= l(:text_paymos_base_url_info) %></em>
+  </p>
+
+  <p>
+    <label for="settings_default_currency"><%= l(:label_paymos_default_currency) %></label>
+    <%= text_field_tag 'settings[default_currency]', settings['default_currency'].to_s.empty? ? 'USD' : settings['default_currency'], size: 12, placeholder: 'USD' %>
+    <em class="info"><%= l(:text_paymos_default_currency_info) %></em>
+  </p>
+
+  <p>
+    <label><%= l(:label_paymos_webhook_endpoint) %></label>
+    <code><%= "#{Setting.protocol}://#{Setting.host_name}/paymos/webhook" %></code>
+    <em class="info"><%= l(:text_paymos_webhook_endpoint_info) %></em>
+  </p>
+</fieldset>
