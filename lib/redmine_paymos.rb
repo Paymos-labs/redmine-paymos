@@ -4,7 +4,7 @@ require 'json'
 require 'time'
 
 module RedminePaymos
-  VERSION = '1.0.0'
+  VERSION = '1.0.1'
   DEFAULT_BASE_URL = 'https://api.paymos.io'
 
   class Error < StandardError; end

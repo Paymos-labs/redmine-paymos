@@ -234,6 +234,7 @@ class PaymosClientTest < Minitest::Test
     assert_equal 'https://pay.paymos.io/i/inv_prod_1', invoice['payment_url']
     assert_equal 'https://api.paymos.io/v1/invoices', requests[0][:url]
     assert_equal "paymos-redmine/#{RedminePaymos::VERSION}", requests[0][:headers]['User-Agent']
+    assert_equal 'paymos-redmine/1.0.1', requests[0][:headers]['User-Agent']
 
     fetched = client.get_invoice('inv_prod_1')
     assert_equal 'paid', fetched['status']
@@ -467,7 +468,7 @@ class PaymosClientTest < Minitest::Test
         ValidationError AuthenticationError PermissionError NotFoundError ConflictError
         GoneError RateLimitError ServerError UnavailableError
       ]
-      raise 'VERSION missing' unless RedminePaymos::VERSION == '1.0.0'
+      raise 'VERSION missing' unless RedminePaymos::VERSION == '1.0.1'
       raise 'DEFAULT_BASE_URL missing' unless RedminePaymos::DEFAULT_BASE_URL == 'https://api.paymos.io'
       raise 'Response missing' unless defined?(RedminePaymos::Response)
       expected_errors.each do |name|
@@ -485,7 +486,7 @@ class PaymosClientTest < Minitest::Test
       Object.send(:remove_const, :RedminePaymos)
       load File.join(root, 'lib/redmine_paymos.rb')
       load File.join(root, 'lib/redmine_paymos/client.rb')
-      raise 'Reload failed for VERSION' unless RedminePaymos::VERSION == '1.0.0'
+      raise 'Reload failed for VERSION' unless RedminePaymos::VERSION == '1.0.1'
       raise 'Reload failed for Client' unless RedminePaymos::Client::DEFAULT_BASE_URL == 'https://api.paymos.io'
 
       # Simulate init.rb under Rails.autoloaders (must not require_relative lib files)
@@ -520,7 +521,7 @@ class PaymosClientTest < Minitest::Test
       Object.prepend(kernel_mod)
       load File.join(root, 'init.rb')
       raise "init.rb called require_relative under Rails.autoloaders: #{require_calls.inspect}" unless require_calls.empty?
-      raise 'init.rb version mismatch' unless registered.dig(:redmine_paymos, :version) == '1.0.0'
+      raise 'init.rb version mismatch' unless registered.dig(:redmine_paymos, :version) == '1.0.1'
 
       puts 'ZEITWERK_OK'
     RUBY
@@ -557,10 +558,24 @@ class PaymosClientTest < Minitest::Test
 
       Setting.plugin_redmine_paymos = { 'webhook_secret' => bad_secret }
       Redmine::Hook.calls.clear
+      warnings = []
+      stub_logger = Object.new
+      stub_logger.define_singleton_method(:warn) { |msg| warnings << msg }
+
       ctrl = PaymosWebhooksController.new
+      ctrl.define_singleton_method(:logger) { stub_logger }
       ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => header })
       ctrl.receive
-      assert_equal :unauthorized, ctrl.rendered[:status]
+      assert_problem_response(
+        ctrl,
+        expected_status: 401,
+        expected_title: 'Unauthorized',
+        expected_code: 'invalid_signature',
+        expected_detail: 'Invalid webhook signature.',
+        forbidden_substrings: ['not configured', 'webhook_not_configured', 'webhook_secret']
+      )
+      assert_equal 1, warnings.length
+      assert_includes warnings[0], 'webhook_secret is not configured'
       assert_empty Redmine::Hook.calls
     end
   end
@@ -613,7 +628,7 @@ class PaymosClientTest < Minitest::Test
     refute_nil meta
     assert_equal 'Paymos Crypto Payments', meta[:name]
     assert_equal 'Paymos Labs', meta[:author]
-    assert_equal '1.0.0', meta[:version]
+    assert_equal '1.0.1', meta[:version]
     assert_equal 'https://paymos.io', meta[:url]
     assert_equal 'https://paymos.io', meta[:author_url]
     assert_equal({ version_or_higher: '5.0.0' }, meta[:requires_redmine])
@@ -676,19 +691,29 @@ class PaymosClientTest < Minitest::Test
     assert_equal 1, Redmine::Hook.calls.length
     assert_equal :paymos_webhook_received, Redmine::Hook.calls[0][:hook]
 
-    # Strict X-Webhook-Signature header only: missing header must return 401
+    # Strict X-Webhook-Signature header only: missing header must return 401 RFC 9457 ProblemDetails
     missing_ctrl = PaymosWebhooksController.new
     missing_ctrl.request = StubRequest.new(raw_body, { 'X-Signature' => valid_sig })
     missing_ctrl.receive
-    assert_equal :unauthorized, missing_ctrl.rendered[:status]
+    assert_problem_response(
+      missing_ctrl,
+      expected_status: 401,
+      expected_title: 'Unauthorized',
+      expected_code: 'invalid_signature'
+    )
 
-    # Signed invalid JSON returns 400
+    # Signed invalid JSON returns 400 RFC 9457 ProblemDetails
     bad_json = '{not-json'
     bad_json_sig = RedminePaymos::Client.sign_webhook(raw_body: bad_json, timestamp: now, secret: secret)
     bad_json_ctrl = PaymosWebhooksController.new
     bad_json_ctrl.request = StubRequest.new(bad_json, { 'X-Webhook-Signature' => bad_json_sig })
     bad_json_ctrl.receive
-    assert_equal :bad_request, bad_json_ctrl.rendered[:status]
+    assert_problem_response(
+      bad_json_ctrl,
+      expected_status: 400,
+      expected_title: 'Bad Request',
+      expected_code: 'invalid_json'
+    )
 
     # Verify CSRF and login skips apply only to :receive
     assert PaymosWebhooksController.skipped_actions.any? { |s| s[:filter] == :verify_authenticity_token && s[:opts][:only] == [:receive] }
@@ -731,7 +756,12 @@ class PaymosClientTest < Minitest::Test
     bad_amount_ctrl.params = { amount: '0.00' }
     bad_amount_ctrl.format_mode = :json
     bad_amount_ctrl.create
-    assert_equal :unprocessable_entity, bad_amount_ctrl.rendered[:status]
+    assert_problem_response(
+      bad_amount_ctrl,
+      expected_status: 422,
+      expected_title: 'Unprocessable Entity',
+      expected_code: 'invalid_invoice_request'
+    )
 
     # Ensure ApplicationController#render_error(arg) is NOT shadowed by PaymosInvoicesController
     assert_equal ApplicationController, PaymosInvoicesController.instance_method(:render_error).owner
@@ -740,9 +770,304 @@ class PaymosClientTest < Minitest::Test
     assert_equal core_arg, bad_amount_ctrl.core_render_error_arg
   end
 
+  def test_webhook_controller_rfc9457_problem_details_and_zero_leakage
+    ensure_controllers_loaded!
+
+    secret = 'whsec_test_secret_leak_check'
+    now = Time.now.to_i
+    raw_body = '{"event_id":"evt_pd_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    Setting.plugin_redmine_paymos = { 'webhook_secret' => secret }
+    Redmine::Hook.calls.clear
+
+    # 1. Timestamp outside replay window (stale and future) -> uniform 401 invalid_signature (no config-presence oracle)
+    stale_sig = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now - 301, secret: secret)
+    stale_ctrl = PaymosWebhooksController.new
+    stale_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => stale_sig })
+    stale_ctrl.receive
+    assert_problem_response(
+      stale_ctrl,
+      expected_status: 401,
+      expected_title: 'Unauthorized',
+      expected_code: 'invalid_signature',
+      expected_detail: 'Invalid webhook signature.',
+      forbidden_substrings: [secret, '301', 'timestamp', 'replay']
+    )
+    assert_empty Redmine::Hook.calls
+
+    future_sig = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now + 301, secret: secret)
+    future_ctrl = PaymosWebhooksController.new
+    future_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => future_sig })
+    future_ctrl.receive
+    assert_problem_response(
+      future_ctrl,
+      expected_status: 401,
+      expected_title: 'Unauthorized',
+      expected_code: 'invalid_signature',
+      expected_detail: 'Invalid webhook signature.',
+      forbidden_substrings: [secret, 'timestamp', 'replay']
+    )
+
+    # 2. Invalid signature (wrong secret / tampered payload) -> uniform 401 invalid_signature
+    wrong_sig = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now, secret: 'whsec_other')
+    wrong_ctrl = PaymosWebhooksController.new
+    wrong_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => wrong_sig })
+    wrong_ctrl.receive
+    assert_problem_response(
+      wrong_ctrl,
+      expected_status: 401,
+      expected_title: 'Unauthorized',
+      expected_code: 'invalid_signature',
+      expected_detail: 'Invalid webhook signature.',
+      forbidden_substrings: [secret, 'whsec_other']
+    )
+
+    # 2b. Verify byte-for-byte identical 401 response across empty secret, stale timestamp, and invalid signature
+    Setting.plugin_redmine_paymos = { 'webhook_secret' => '' }
+    unconfigured_ctrl = PaymosWebhooksController.new
+    unconfigured_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => stale_sig })
+    unconfigured_ctrl.receive
+    assert_equal JSON.generate(wrong_ctrl.rendered[:json]), JSON.generate(unconfigured_ctrl.rendered[:json])
+    assert_equal JSON.generate(wrong_ctrl.rendered[:json]), JSON.generate(stale_ctrl.rendered[:json])
+    assert_equal wrong_ctrl.rendered[:status], unconfigured_ctrl.rendered[:status]
+    assert_equal wrong_ctrl.rendered[:content_type], unconfigured_ctrl.rendered[:content_type]
+    Setting.plugin_redmine_paymos = { 'webhook_secret' => secret }
+
+    # 3. Signed invalid JSON -> 400 invalid_json (never leaks JSON::ParserError message or raw token)
+    bad_json = '{LEAK_JSON_TOKEN_987'
+    bad_json_sig = RedminePaymos::Client.sign_webhook(raw_body: bad_json, timestamp: now, secret: secret)
+    bad_json_ctrl = PaymosWebhooksController.new
+    bad_json_ctrl.request = StubRequest.new(bad_json, { 'X-Webhook-Signature' => bad_json_sig })
+    bad_json_ctrl.receive
+    assert_problem_response(
+      bad_json_ctrl,
+      expected_status: 400,
+      expected_title: 'Bad Request',
+      expected_code: 'invalid_json',
+      forbidden_substrings: ['LEAK_JSON_TOKEN_987', 'unexpected token', 'JSON::ParserError']
+    )
+
+    # 4. Signed malformed event payloads -> 400 invalid_payload
+    [
+      '[1,2,3]',
+      '"just-a-string"',
+      '{"event_type":"invoice.paid"}',
+      '{"event_id":"   ","event_type":"invoice.paid"}',
+      '{"event_id":"evt_1","event_type":""}'
+    ].each do |malformed|
+      malformed_sig = RedminePaymos::Client.sign_webhook(raw_body: malformed, timestamp: now, secret: secret)
+      malformed_ctrl = PaymosWebhooksController.new
+      malformed_ctrl.request = StubRequest.new(malformed, { 'X-Webhook-Signature' => malformed_sig })
+      malformed_ctrl.receive
+      assert_problem_response(
+        malformed_ctrl,
+        expected_status: 400,
+        expected_title: 'Bad Request',
+        expected_code: 'invalid_payload',
+        forbidden_substrings: [secret]
+      )
+    end
+
+    # 5. Exception message injected from verify_webhook! -> never leaked over HTTP
+    singleton = RedminePaymos::Client.singleton_class
+    singleton.alias_method(:__paymos_orig_verify_webhook_bang, :verify_webhook!)
+    begin
+      singleton.remove_method(:verify_webhook!)
+      singleton.define_method(:verify_webhook!) do |**_kwargs|
+        raise RedminePaymos::SignatureMismatchError, 'INTERNAL_VERIFY_LEAK_sk_live_secret_123'
+      end
+
+      leak_ctrl = PaymosWebhooksController.new
+      leak_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => 't=1,v1=aa' })
+      leak_ctrl.receive
+      assert_problem_response(
+        leak_ctrl,
+        expected_status: 401,
+        expected_title: 'Unauthorized',
+        expected_code: 'invalid_signature',
+        forbidden_substrings: ['INTERNAL_VERIFY_LEAK', 'sk_live_secret_123']
+      )
+    ensure
+      singleton.remove_method(:verify_webhook!)
+      singleton.alias_method(:verify_webhook!, :__paymos_orig_verify_webhook_bang)
+      singleton.remove_method(:__paymos_orig_verify_webhook_bang)
+    end
+
+    # 6. Downstream Redmine::Hook exception -> 500 webhook_handler_error with zero exception leakage
+    valid_sig = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now, secret: secret)
+    hook_singleton = Redmine::Hook.singleton_class
+    hook_singleton.alias_method(:__paymos_orig_call_hook, :call_hook)
+    begin
+      hook_singleton.remove_method(:call_hook)
+      hook_singleton.define_method(:call_hook) do |*_args, **_kwargs|
+        raise RuntimeError, 'PG::ConnectionBad password=LEAK_DB_SECRET_42'
+      end
+
+      err_ctrl = PaymosWebhooksController.new
+      err_ctrl.request = StubRequest.new(raw_body, { 'X-Webhook-Signature' => valid_sig })
+      err_ctrl.receive
+      assert_problem_response(
+        err_ctrl,
+        expected_status: 500,
+        expected_title: 'Internal Server Error',
+        expected_code: 'webhook_handler_error',
+        forbidden_substrings: ['PG::ConnectionBad', 'LEAK_DB_SECRET_42', 'password=']
+      )
+    ensure
+      hook_singleton.remove_method(:call_hook)
+      hook_singleton.alias_method(:call_hook, :__paymos_orig_call_hook)
+      hook_singleton.remove_method(:__paymos_orig_call_hook)
+    end
+  end
+
+  def test_invoice_controller_rfc9457_problem_details_and_zero_leakage
+    ensure_controllers_loaded!
+
+    project = Struct.new(:identifier).new('billing')
+
+    # 1. ArgumentError (client-side validation) -> 422 invalid_invoice_request without leaking e.message
+    arg_client = Object.new
+    arg_client.define_singleton_method(:create_invoice) do |**_kwargs|
+      raise ArgumentError, 'LEAK_ARG_SECRET_11 internal stack detail'
+    end
+    arg_ctrl = PaymosInvoicesController.new
+    arg_ctrl.instance_variable_set(:@project, project)
+    arg_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-arg' }
+    arg_ctrl.format_mode = :json
+    arg_ctrl.define_singleton_method(:build_client) { arg_client }
+    arg_ctrl.create
+    assert_problem_response(
+      arg_ctrl,
+      expected_status: 422,
+      expected_title: 'Unprocessable Entity',
+      expected_code: 'invalid_invoice_request',
+      forbidden_substrings: ['LEAK_ARG_SECRET_11', 'internal stack detail']
+    )
+
+    # 2. ConfigurationError -> 500 paymos_not_configured without leaking e.message
+    cfg_ctrl = PaymosInvoicesController.new
+    cfg_ctrl.instance_variable_set(:@project, project)
+    cfg_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-cfg' }
+    cfg_ctrl.format_mode = :json
+    cfg_ctrl.define_singleton_method(:build_client) do
+      raise RedminePaymos::ConfigurationError, 'LEAK_CFG_sk_live_secret_22'
+    end
+    cfg_ctrl.create
+    assert_problem_response(
+      cfg_ctrl,
+      expected_status: 500,
+      expected_title: 'Internal Server Error',
+      expected_code: 'paymos_not_configured',
+      forbidden_substrings: ['LEAK_CFG_sk_live_secret_22', 'api_secret']
+    )
+
+    # 3. Upstream 409 ApiError -> 409 upstream_conflict without leaking raw upstream detail/body
+    api_409_client = Object.new
+    api_409_client.define_singleton_method(:create_invoice) do |**_kwargs|
+      raise RedminePaymos.api_error(
+        409,
+        JSON.generate({
+          'type' => 'about:blank',
+          'title' => 'Conflict',
+          'status' => 409,
+          'detail' => 'LEAK_UPSTREAM_409_SECRET',
+          'code' => 'conflict'
+        })
+      )
+    end
+    api_409_ctrl = PaymosInvoicesController.new
+    api_409_ctrl.instance_variable_set(:@project, project)
+    api_409_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-409' }
+    api_409_ctrl.format_mode = :json
+    api_409_ctrl.define_singleton_method(:build_client) { api_409_client }
+    api_409_ctrl.create
+    assert_problem_response(
+      api_409_ctrl,
+      expected_status: 409,
+      expected_title: 'Conflict',
+      expected_code: 'upstream_conflict',
+      forbidden_substrings: ['LEAK_UPSTREAM_409_SECRET']
+    )
+
+    # 4. Upstream 503 HTML ApiError -> 502 upstream_error without leaking raw HTML/stacktrace
+    api_503_client = Object.new
+    api_503_client.define_singleton_method(:create_invoice) do |**_kwargs|
+      raise RedminePaymos.api_error(503, '<html>LEAK_HTML_STACKTRACE_503</html>')
+    end
+    api_503_ctrl = PaymosInvoicesController.new
+    api_503_ctrl.instance_variable_set(:@project, project)
+    api_503_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-503' }
+    api_503_ctrl.format_mode = :json
+    api_503_ctrl.define_singleton_method(:build_client) { api_503_client }
+    api_503_ctrl.create
+    assert_problem_response(
+      api_503_ctrl,
+      expected_status: 502,
+      expected_title: 'Bad Gateway',
+      expected_code: 'upstream_error',
+      forbidden_substrings: ['LEAK_HTML_STACKTRACE_503', '<html>']
+    )
+
+    # 5. Transport/network RedminePaymos::Error -> 502 upstream_error without leaking socket message
+    net_client = Object.new
+    net_client.define_singleton_method(:create_invoice) do |**_kwargs|
+      raise RedminePaymos::Error, 'Paymos request failed: getaddrinfo LEAK_INTERNAL_HOST_99'
+    end
+    net_ctrl = PaymosInvoicesController.new
+    net_ctrl.instance_variable_set(:@project, project)
+    net_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-net' }
+    net_ctrl.format_mode = :json
+    net_ctrl.define_singleton_method(:build_client) { net_client }
+    net_ctrl.create
+    assert_problem_response(
+      net_ctrl,
+      expected_status: 502,
+      expected_title: 'Bad Gateway',
+      expected_code: 'upstream_error',
+      forbidden_substrings: ['LEAK_INTERNAL_HOST_99', 'getaddrinfo']
+    )
+
+    # 6. HTML format on transport error -> safe redirect flash without leaking internal exception
+    html_err_ctrl = PaymosInvoicesController.new
+    html_err_ctrl.instance_variable_set(:@project, project)
+    html_err_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-html-net' }
+    html_err_ctrl.format_mode = :html
+    html_err_ctrl.define_singleton_method(:build_client) { net_client }
+    html_err_ctrl.create
+    assert_equal '/projects/billing', html_err_ctrl.redirected[:url]
+    refute_includes html_err_ctrl.flash[:error].to_s, 'LEAK_INTERNAL_HOST_99'
+    refute_includes html_err_ctrl.flash[:error].to_s, 'getaddrinfo'
+  end
+
   private
 
   StubRequest = Struct.new(:raw_post, :headers)
+  StubResponse = Struct.new(:headers)
+
+  def assert_problem_response(ctrl, expected_status:, expected_title:, expected_code:, expected_detail: nil, forbidden_substrings: [])
+    rendered = ctrl.rendered
+    refute_nil rendered, 'expected controller to render a ProblemDetails response'
+    assert_equal expected_status, rendered[:status]
+    assert_equal 'application/problem+json; charset=utf-8', rendered[:content_type]
+    assert_equal 'nosniff', ctrl.response.headers['X-Content-Type-Options']
+    assert_equal 'no-store', ctrl.response.headers['Cache-Control']
+
+    raw_json = JSON.generate(rendered[:json])
+    parsed = JSON.parse(raw_json)
+    assert_equal %w[code detail status title type], parsed.keys.sort
+    refute parsed.key?('error'), 'RFC 9457 ProblemDetails must not include legacy "error" key'
+    assert_equal "https://paymos.io/docs/errors/codes##{expected_code}", parsed['type']
+    assert_equal expected_title, parsed['title']
+    assert_equal expected_status, parsed['status']
+    assert_kind_of Integer, parsed['status']
+    assert_equal expected_code, parsed['code']
+    assert_kind_of String, parsed['detail']
+    refute_empty parsed['detail'].strip
+    assert_equal expected_detail, parsed['detail'] unless expected_detail.nil?
+
+    forbidden_substrings.each do |secret|
+      refute_includes raw_json, secret, "HTTP error body must not leak #{secret.inspect}"
+    end
+  end
 
   def ensure_controllers_loaded!
     ensure_controller_stubs!
@@ -754,7 +1079,7 @@ class PaymosClientTest < Minitest::Test
     unless defined?(::ApplicationController)
       Object.const_set(:ApplicationController, Class.new do
         attr_accessor :request, :params, :format_mode
-        attr_reader :rendered, :redirected, :flash, :core_render_error_arg
+        attr_reader :response, :rendered, :redirected, :flash, :core_render_error_arg
 
         def self.skipped_actions
           @skipped_actions ||= []
@@ -775,6 +1100,7 @@ class PaymosClientTest < Minitest::Test
         def self.accept_api_auth(*_actions); end
 
         def initialize
+          @response = StubResponse.new({})
           @flash = {}
           @params = {}
           @format_mode = :json

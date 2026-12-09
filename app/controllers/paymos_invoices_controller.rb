@@ -4,6 +4,34 @@ require 'securerandom'
 require 'uri'
 
 class PaymosInvoicesController < ApplicationController
+  PROBLEM_TYPE_BASE = 'https://paymos.io/docs/errors/codes#'
+  PROBLEM_CONTENT_TYPE = 'application/problem+json; charset=utf-8'
+
+  PROBLEM_TITLES = {
+    400 => 'Bad Request',
+    401 => 'Unauthorized',
+    403 => 'Forbidden',
+    404 => 'Not Found',
+    405 => 'Method Not Allowed',
+    409 => 'Conflict',
+    422 => 'Unprocessable Entity',
+    429 => 'Too Many Requests',
+    500 => 'Internal Server Error',
+    502 => 'Bad Gateway',
+    503 => 'Service Unavailable',
+    504 => 'Gateway Timeout'
+  }.freeze
+
+  UPSTREAM_STATUS_PROBLEMS = {
+    400 => { code: 'upstream_bad_request', detail: 'Paymos API rejected the invoice request.' },
+    401 => { code: 'upstream_unauthorized', detail: 'Paymos API authentication failed.' },
+    403 => { code: 'upstream_forbidden', detail: 'Paymos API refused the invoice request.' },
+    404 => { code: 'upstream_not_found', detail: 'Requested Paymos resource was not found.' },
+    409 => { code: 'upstream_conflict', detail: 'Paymos API reported an invoice conflict.' },
+    422 => { code: 'validation_failed', detail: 'Paymos API rejected the invoice parameters.' },
+    429 => { code: 'rate_limited', detail: 'Paymos API rate limit exceeded. Please retry later.' }
+  }.freeze
+
   accept_api_auth :create
 
   before_action :find_project_by_project_id
@@ -43,13 +71,47 @@ class PaymosInvoicesController < ApplicationController
         end
       end
     end
-  rescue RedminePaymos::ConfigurationError, ArgumentError => e
-    render_paymos_error(e.message, status: :unprocessable_entity)
+  rescue ArgumentError => e
+    log_warn("Paymos invoice request rejected (#{e.class})")
+    render_paymos_error(
+      status_code: 422,
+      title: problem_title_for_status(422),
+      code: 'invalid_invoice_request',
+      detail: 'Invalid invoice request parameters.'
+    )
+  rescue RedminePaymos::ConfigurationError => e
+    log_warn("Paymos plugin configuration error (#{e.class})")
+    render_paymos_error(
+      status_code: 500,
+      title: problem_title_for_status(500),
+      code: 'paymos_not_configured',
+      detail: 'Paymos payment gateway is not configured.'
+    )
   rescue RedminePaymos::ApiError => e
-    http_status = (400..499).cover?(e.status) ? e.status : :bad_gateway
-    render_paymos_error(e.detail, status: http_status, code: e.code)
+    http_status = (400..499).cover?(e.status) ? e.status : 502
+    log_warn("Paymos API request failed (status=#{e.status}, class=#{e.class})")
+    mapped = UPSTREAM_STATUS_PROBLEMS.fetch(
+      http_status,
+      if (400..499).cover?(http_status)
+        { code: 'upstream_request_failed', detail: 'The upstream Paymos API request failed.' }
+      else
+        { code: 'upstream_error', detail: 'Paymos upstream service is currently unavailable.' }
+      end
+    )
+    render_paymos_error(
+      status_code: http_status,
+      title: problem_title_for_status(http_status),
+      code: mapped[:code],
+      detail: mapped[:detail]
+    )
   rescue RedminePaymos::Error => e
-    render_paymos_error(e.message, status: :bad_gateway)
+    log_warn("Paymos upstream error (#{e.class})")
+    render_paymos_error(
+      status_code: 502,
+      title: problem_title_for_status(502),
+      code: 'upstream_error',
+      detail: 'Paymos upstream service is currently unavailable.'
+    )
   end
 
   private
@@ -135,14 +197,32 @@ class PaymosInvoicesController < ApplicationController
     respond_to?(:l) ? l(key) : fallback
   end
 
-  def render_paymos_error(message, status:, code: nil)
-    payload = { error: message }
-    payload[:code] = code unless code.to_s.empty?
+  def problem_title_for_status(status_code)
+    PROBLEM_TITLES.fetch(status_code, status_code >= 500 ? 'Bad Gateway' : 'Request Failed')
+  end
 
+  def log_warn(message)
+    logger.warn(message) if respond_to?(:logger) && logger
+  end
+
+  def render_paymos_error(status_code:, title:, code:, detail:)
     respond_to do |format|
-      format.json { render json: payload, status: status }
+      format.json do
+        if respond_to?(:response) && response.respond_to?(:headers)
+          response.headers['X-Content-Type-Options'] = 'nosniff'
+          response.headers['Cache-Control'] = 'no-store'
+        end
+
+        render json: {
+          type: "#{PROBLEM_TYPE_BASE}#{code}",
+          title: title,
+          status: status_code,
+          detail: detail,
+          code: code
+        }, status: status_code, content_type: PROBLEM_CONTENT_TYPE
+      end
       format.html do
-        flash[:error] = respond_to?(:l) ? l(:error_paymos_invoice_failed, message: message) : message
+        flash[:error] = respond_to?(:l) ? l(:error_paymos_invoice_failed, message: detail) : detail
         redirect_to project_path(@project)
       end
     end

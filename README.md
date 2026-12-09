@@ -117,7 +117,7 @@ refund = client.create_refund(
 
 ### Handle verified Paymos webhooks with a Redmine hook listener
 
-`PaymosWebhooksController#receive` verifies `X-Webhook-Signature` against the raw POST body before parsing JSON, rejects invalid signatures or timestamps outside the 300-second replay window with HTTP `401`, and dispatches the `:paymos_webhook_received` hook:
+`PaymosWebhooksController#receive` verifies `X-Webhook-Signature` against the raw POST body before parsing JSON, rejects invalid signatures or timestamps outside the 300-second replay window with HTTP `401` RFC 9457 Problem Details (`application/problem+json; charset=utf-8`), and dispatches the `:paymos_webhook_received` hook:
 
 ```ruby
 class PaymosBillingHookListener < Redmine::Hook::Listener
@@ -131,6 +131,20 @@ class PaymosBillingHookListener < Redmine::Hook::Listener
     Rails.logger.info("Paymos invoice #{invoice_id} settled (event #{event_id})")
   end
 end
+```
+
+### Error Responses (RFC 9457)
+
+All JSON error responses from `POST /paymos/webhook` and `POST /projects/:project_id/paymos/invoices.json` return canonical Paymos RFC 9457 Problem Details with `Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`. On `POST /paymos/webhook`, unconfigured secrets, expired timestamps, and invalid signatures return a uniform `401` `invalid_signature` response so configuration state cannot be probed. Raw exception messages, stack traces, and upstream payloads are never echoed in HTTP error responses:
+
+```json
+{
+  "type": "https://paymos.io/docs/errors/codes#invalid_signature",
+  "title": "Unauthorized",
+  "status": 401,
+  "detail": "Invalid webhook signature.",
+  "code": "invalid_signature"
+}
 ```
 
 ## Testing
