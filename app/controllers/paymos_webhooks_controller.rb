@@ -63,6 +63,21 @@ class PaymosWebhooksController < ApplicationController
       )
     end
 
+    api_key = plugin_settings['api_key'].to_s.strip
+    unless RedminePaymos::Client.webhook_environment_matches?(
+      event,
+      api_key: api_key,
+      webhook_secret: secret
+    )
+      log_warn('Paymos webhook rejected due to environment mismatch')
+      return render_problem(
+        status_code: 403,
+        title: 'Forbidden',
+        code: 'environment_mismatch',
+        detail: 'Webhook event environment does not match configured Paymos credentials.'
+      )
+    end
+
     if defined?(Redmine::Hook)
       begin
         Redmine::Hook.call_hook(

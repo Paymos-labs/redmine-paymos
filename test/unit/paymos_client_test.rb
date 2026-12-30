@@ -311,31 +311,90 @@ class PaymosClientTest < Minitest::Test
   end
 
   def test_base_url_validation
-    assert_raises(RedminePaymos::ConfigurationError) do
-      RedminePaymos::Client.new(api_key: 'pk_test_key', api_secret: 'sk_test_secret', base_url: 'http://api.paymos.io')
+    [
+      'http://api.paymos.io',
+      'https://api.paymos.io/v1',
+      'https://api.paymos.io/proxy',
+      'https://api.paymos.io///',
+      'https://api.paymos.io//',
+      'https://api.paymos.io?a=1',
+      'https://api.paymos.io#frag',
+      'https://user:pass@api.paymos.io',
+      'https://api%2epaymos.io',
+      'https://169.254.169.254',
+      'https://127.0.0.1',
+      'https://10.0.0.1',
+      'https://[::1]',
+      'https://[::ffff:127.0.0.1]',
+      'https://[fe80::1%25eth0]',
+      'https://0x7f000001',
+      'https://2130706433',
+      'https://127.1',
+      'https://localhost',
+      'https://sub.localhost',
+      'https://svc.local',
+      'https://meta.internal',
+      'https://box.localdomain',
+      'https://router.home.arpa',
+      'https://metadata.google.internal',
+      'http://127.0.0.1:4567',
+      'http://localhost:4567',
+      'http://[::1]:4567',
+      'http://[::1]'
+    ].each do |bad_url|
+      assert_raises(RedminePaymos::ConfigurationError, "expected #{bad_url} to be rejected") do
+        RedminePaymos::Client.new(api_key: 'pk_test_key', api_secret: 'sk_test_secret', base_url: bad_url)
+      end
     end
-    assert_raises(RedminePaymos::ConfigurationError) do
-      RedminePaymos::Client.new(api_key: 'pk_test_key', api_secret: 'sk_test_secret', base_url: 'https://api.paymos.io/v1')
+
+    # Even with explicit allow_loopback_http: true, non-loopback HTTP, paths, userinfo, and HTTPS IP literals remain rejected
+    [
+      'http://api.paymos.io',
+      'http://169.254.169.254',
+      'http://user@127.0.0.1:4567',
+      'http://127.0.0.1:4567/proxy',
+      'http://127.0.0.1:4567///',
+      'https://169.254.169.254'
+    ].each do |bad_url|
+      assert_raises(RedminePaymos::ConfigurationError, "expected #{bad_url} to be rejected even with opt-in") do
+        RedminePaymos::Client.new(
+          api_key: 'pk_test_key',
+          api_secret: 'sk_test_secret',
+          base_url: bad_url,
+          allow_loopback_http: true
+        )
+      end
     end
 
     loopback = RedminePaymos::Client.new(
       api_key: 'pk_test_key',
       api_secret: 'sk_test_secret',
-      base_url: 'http://127.0.0.1:4567'
+      base_url: 'http://127.0.0.1:4567',
+      allow_loopback_http: true
     )
     assert_equal 'http://127.0.0.1:4567', loopback.base_url
+
+    localhost_loopback = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      base_url: 'http://localhost:4567',
+      allow_loopback_http: true
+    )
+    assert_equal 'http://localhost:4567', localhost_loopback.base_url
 
     ipv6_loopback = RedminePaymos::Client.new(
       api_key: 'pk_test_key',
       api_secret: 'sk_test_secret',
-      base_url: 'http://[::1]:4567'
+      base_url: 'http://[::1]:4567',
+      allow_loopback_http: true
     )
     assert_equal 'http://[::1]:4567', ipv6_loopback.base_url
 
     ipv6_default_port = RedminePaymos::Client.new(
       api_key: 'pk_test_key',
       api_secret: 'sk_test_secret',
-      base_url: 'http://[::1]'
+      base_url: 'http://[::1]',
+      allow_loopback_http: true
     )
     assert_equal 'http://[::1]', ipv6_default_port.base_url
   end
@@ -442,6 +501,7 @@ class PaymosClientTest < Minitest::Test
         api_key: 'pk_test_key',
         api_secret: 'sk_test_secret',
         base_url: 'http://[::1]:4567',
+        allow_loopback_http: true,
         clock: -> { 1_700_000_000 }
       )
       result = client.get_invoice('inv_v6')
@@ -668,7 +728,7 @@ class PaymosClientTest < Minitest::Test
 
     secret = 'whsec_test_secret'
     now = Time.now.to_i
-    raw_body = '{"event_id":"evt_live_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    raw_body = '{"event_id":"evt_live_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}'
     valid_sig = RedminePaymos::Client.sign_webhook(raw_body: raw_body, timestamp: now, secret: secret)
 
     Setting.plugin_redmine_paymos = {
@@ -775,7 +835,7 @@ class PaymosClientTest < Minitest::Test
 
     secret = 'whsec_test_secret_leak_check'
     now = Time.now.to_i
-    raw_body = '{"event_id":"evt_pd_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    raw_body = '{"event_id":"evt_pd_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}'
     Setting.plugin_redmine_paymos = { 'webhook_secret' => secret }
     Redmine::Hook.calls.clear
 
@@ -1036,6 +1096,227 @@ class PaymosClientTest < Minitest::Test
     assert_equal '/projects/billing', html_err_ctrl.redirected[:url]
     refute_includes html_err_ctrl.flash[:error].to_s, 'LEAK_INTERNAL_HOST_99'
     refute_includes html_err_ctrl.flash[:error].to_s, 'getaddrinfo'
+  end
+
+  def test_rejects_dot_segment_resource_ids_before_http
+    requests = []
+    client = RedminePaymos::Client.new(
+      api_key: 'pk_test_key',
+      api_secret: 'sk_test_secret',
+      transport: lambda { |*args|
+        requests << args
+        raise 'unexpected HTTP request'
+      }
+    )
+
+    assert_equal 'a%2Fb', RedminePaymos::Client.path_segment('a/b')
+
+    ['.', '..', ' . ', ' .. ', "\t..\n"].each do |bad_id|
+      assert_raises(ArgumentError) { RedminePaymos::Client.path_segment(bad_id) }
+      assert_raises(ArgumentError) { client.get_invoice(bad_id) }
+      assert_raises(ArgumentError) { client.cancel_invoice(bad_id, reason: 'x') }
+    end
+    assert_empty requests
+  end
+
+  def test_invoice_controller_checkout_payment_url_allowlist
+    ensure_controllers_loaded!
+
+    project = Struct.new(:identifier).new('billing')
+
+    [
+      'https://checkout.paymos.io/invoice/inv_1',
+      'https://pay.paymos.io/i/inv_1',
+      'https://pay.paymos.io/i/inv_1?lang=en',
+      'https://pay.paymos.io:443/i/inv_1'
+    ].each do |allowed_url|
+      fake_client = Object.new
+      fake_client.define_singleton_method(:create_invoice) do |**_kwargs|
+        { 'invoice_id' => 'inv_ok', 'payment_url' => allowed_url }
+      end
+
+      ctrl = PaymosInvoicesController.new
+      ctrl.instance_variable_set(:@project, project)
+      ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-ok' }
+      ctrl.format_mode = :html
+      ctrl.define_singleton_method(:build_client) { fake_client }
+      ctrl.create
+      assert_equal allowed_url, ctrl.redirected[:url], "expected #{allowed_url} to be allowed"
+      assert_equal true, ctrl.redirected[:opts][:allow_other_host]
+    end
+
+    [
+      'https://evil.example/pay',
+      'https://evil.paymos.io/i/inv_1',
+      'https://pay.paymos.io.evil.com/i/inv_1',
+      'https://pay.paymos.io./i/inv_1',
+      'https://pay.paymos.io:8443/i/inv_1',
+      'https://pay.paymos.io:0443/i/inv_1',
+      'https://user:pass@pay.paymos.io/i/inv_1',
+      'https://pay.paymos.io@evil.example/i/inv_1',
+      'http://pay.paymos.io/i/inv_1',
+      'javascript:alert(1)',
+      "https://pay.paymos.io/i/inv_1\r\n",
+      'https://pay.paymos.io\\evil.example/i/inv_1',
+      ' https://pay.paymos.io/i/inv_1'
+    ].each do |bad_url|
+      fake_client = Object.new
+      fake_client.define_singleton_method(:create_invoice) do |**_kwargs|
+        { 'invoice_id' => 'inv_bad', 'payment_url' => bad_url }
+      end
+
+      ctrl = PaymosInvoicesController.new
+      ctrl.instance_variable_set(:@project, project)
+      ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-bad' }
+      ctrl.format_mode = :html
+      ctrl.define_singleton_method(:build_client) { fake_client }
+      ctrl.create
+      assert_equal '/projects/billing', ctrl.redirected[:url], "expected #{bad_url.inspect} to be rejected"
+      refute_empty ctrl.flash[:error].to_s
+    end
+  end
+
+  def test_webhook_environment_parity_and_client_prefix_guard
+    ensure_controllers_loaded!
+
+    # Client.new rejects conflicting api_key vs whsec_live_/whsec_test_
+    assert_raises(RedminePaymos::ConfigurationError) do
+      RedminePaymos::Client.new(
+        api_key: 'pk_live_123',
+        api_secret: 'sk_live_456',
+        webhook_secret: 'whsec_test_789'
+      )
+    end
+    assert_raises(RedminePaymos::ConfigurationError) do
+      RedminePaymos::Client.new(
+        api_key: 'pk_test_123',
+        api_secret: 'sk_test_456',
+        webhook_secret: 'whsec_live_789'
+      )
+    end
+
+    now = Time.now.to_i
+
+    # 1. Live api_key + whsec_live_ + is_test: false -> 200 & hook called
+    live_secret = 'whsec_live_prod_secret'
+    live_body = '{"event_id":"evt_live_ok","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":false}}'
+    Setting.plugin_redmine_paymos = { 'api_key' => 'pk_live_prod', 'webhook_secret' => live_secret }
+    Redmine::Hook.calls.clear
+
+    ctrl_ok = PaymosWebhooksController.new
+    ctrl_ok.request = StubRequest.new(
+      live_body,
+      { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: live_body, timestamp: now, secret: live_secret) }
+    )
+    ctrl_ok.receive
+    assert_equal :ok, ctrl_ok.rendered[:status]
+    assert_equal 1, Redmine::Hook.calls.length
+
+    # 2. Sandbox webhook (is_test: true) against Live credentials -> 403 environment_mismatch before hook
+    sandbox_body = '{"event_id":"evt_sandbox_attack","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}'
+    Redmine::Hook.calls.clear
+    ctrl_mismatch = PaymosWebhooksController.new
+    ctrl_mismatch.request = StubRequest.new(
+      sandbox_body,
+      { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: sandbox_body, timestamp: now, secret: live_secret) }
+    )
+    ctrl_mismatch.receive
+    assert_problem_response(
+      ctrl_mismatch,
+      expected_status: 403,
+      expected_title: 'Forbidden',
+      expected_code: 'environment_mismatch',
+      forbidden_substrings: [live_secret, 'pk_live_prod']
+    )
+    assert_empty Redmine::Hook.calls
+
+    # 3. Conflicting api_key (pk_live_) vs webhook_secret (whsec_test_) -> 403 regardless of is_test value
+    test_secret = 'whsec_test_conflict_secret'
+    Setting.plugin_redmine_paymos = { 'api_key' => 'pk_live_prod', 'webhook_secret' => test_secret }
+    [live_body, sandbox_body].each do |candidate_body|
+      Redmine::Hook.calls.clear
+      ctrl_conflict = PaymosWebhooksController.new
+      ctrl_conflict.request = StubRequest.new(
+        candidate_body,
+        { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: candidate_body, timestamp: now, secret: test_secret) }
+      )
+      ctrl_conflict.receive
+      assert_problem_response(
+        ctrl_conflict,
+        expected_status: 403,
+        expected_title: 'Forbidden',
+        expected_code: 'environment_mismatch',
+        forbidden_substrings: [test_secret, 'pk_live_prod']
+      )
+      assert_empty Redmine::Hook.calls
+    end
+
+    # 4. Missing, null, string, integer, or non-object data.is_test -> 403 environment_mismatch before hook
+    Setting.plugin_redmine_paymos = { 'api_key' => 'pk_test_key', 'webhook_secret' => test_secret }
+    [
+      '{"event_id":"evt_missing","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}',
+      '{"event_id":"evt_null","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":null}}',
+      '{"event_id":"evt_str_true","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":"true"}}',
+      '{"event_id":"evt_str_false","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":"false"}}',
+      '{"event_id":"evt_int_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":1}}',
+      '{"event_id":"evt_int_0","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":0}}',
+      '{"event_id":"evt_no_data","event_type":"invoice.paid","version":1,"occurred_at":1700000000}'
+    ].each do |bad_env_body|
+      Redmine::Hook.calls.clear
+      ctrl_bad = PaymosWebhooksController.new
+      ctrl_bad.request = StubRequest.new(
+        bad_env_body,
+        { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: bad_env_body, timestamp: now, secret: test_secret) }
+      )
+      ctrl_bad.receive
+      assert_problem_response(
+        ctrl_bad,
+        expected_status: 403,
+        expected_title: 'Forbidden',
+        expected_code: 'environment_mismatch'
+      )
+      assert_empty Redmine::Hook.calls
+    end
+
+    # 5. Live api_key + generic unprefixed whsec_* enforces live environment
+    generic_secret = 'whsec_generic_unprefixed'
+    Setting.plugin_redmine_paymos = { 'api_key' => 'pk_live_prod', 'webhook_secret' => generic_secret }
+    Redmine::Hook.calls.clear
+    ctrl_gen_reject = PaymosWebhooksController.new
+    ctrl_gen_reject.request = StubRequest.new(
+      sandbox_body,
+      { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: sandbox_body, timestamp: now, secret: generic_secret) }
+    )
+    ctrl_gen_reject.receive
+    assert_problem_response(
+      ctrl_gen_reject,
+      expected_status: 403,
+      expected_title: 'Forbidden',
+      expected_code: 'environment_mismatch'
+    )
+    assert_empty Redmine::Hook.calls
+
+    ctrl_gen_ok = PaymosWebhooksController.new
+    ctrl_gen_ok.request = StubRequest.new(
+      live_body,
+      { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: live_body, timestamp: now, secret: generic_secret) }
+    )
+    ctrl_gen_ok.receive
+    assert_equal :ok, ctrl_gen_ok.rendered[:status]
+    assert_equal 1, Redmine::Hook.calls.length
+
+    # 6. Generic unprefixed whsec_* with no api_key remains backwards compatible
+    no_is_test_body = '{"event_id":"evt_compat","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+    Setting.plugin_redmine_paymos = { 'webhook_secret' => generic_secret }
+    Redmine::Hook.calls.clear
+    ctrl_compat = PaymosWebhooksController.new
+    ctrl_compat.request = StubRequest.new(
+      no_is_test_body,
+      { 'X-Webhook-Signature' => RedminePaymos::Client.sign_webhook(raw_body: no_is_test_body, timestamp: now, secret: generic_secret) }
+    )
+    ctrl_compat.receive
+    assert_equal :ok, ctrl_compat.rendered[:status]
+    assert_equal 1, Redmine::Hook.calls.length
   end
 
   private

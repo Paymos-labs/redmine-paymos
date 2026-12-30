@@ -6,6 +6,7 @@ require 'uri'
 class PaymosInvoicesController < ApplicationController
   PROBLEM_TYPE_BASE = 'https://paymos.io/docs/errors/codes#'
   PROBLEM_CONTENT_TYPE = 'application/problem+json; charset=utf-8'
+  ALLOWED_PAYMENT_HOSTS = %w[checkout.paymos.io pay.paymos.io].freeze
 
   PROBLEM_TITLES = {
     400 => 'Bad Request',
@@ -187,8 +188,32 @@ class PaymosInvoicesController < ApplicationController
   end
 
   def safe_payment_url?(url)
+    return false unless url.is_a?(String) && !url.empty?
+    return false unless url.ascii_only?
+    return false if url.match?(/[\x00-\x1f\x7f\s\\]/)
+    return false unless url.match?(%r{\Ahttps://}i)
+
+    after_scheme = url[8..]
+    authority = after_scheme.split(%r{[/?#]}, 2).first.to_s
+    return false if authority.empty? || authority.include?('@') || authority.include?('%')
+
+    auth_match = authority.match(/\A([^:\[\]]+)(?::(\d{1,5}))?\z/)
+    return false if auth_match.nil?
+
+    raw_host = auth_match[1]
+    raw_port = auth_match[2]
+    return false if raw_port && raw_port != '443'
+
+    host = raw_host.downcase
+    return false unless ALLOWED_PAYMENT_HOSTS.include?(host)
+
     uri = URI.parse(url)
-    uri.is_a?(URI::HTTPS) && !uri.host.to_s.empty?
+    return false unless uri.is_a?(URI::HTTPS)
+    return false unless uri.userinfo.nil? && uri.user.nil? && uri.password.nil?
+    return false unless uri.hostname.to_s.downcase == host
+    return false unless uri.port.nil? || uri.port == 443
+
+    true
   rescue URI::InvalidURIError
     false
   end

@@ -2,6 +2,7 @@
 
 require 'base64'
 require 'digest'
+require 'ipaddr'
 require 'json'
 require 'net/http'
 require 'openssl'
@@ -18,6 +19,9 @@ module RedminePaymos
     SAFE_METHODS = %w[GET HEAD OPTIONS].freeze
     REFUND_MODES = %w[full overpayment].freeze
     SUPPORTED_CRYPTO_ASSETS = %w[USDT USDC USD1 DAI XAUT].freeze
+    LOOPBACK_HOSTS = %w[localhost 127.0.0.1 ::1].freeze
+    BLOCKED_HOSTS = %w[localhost ip6-localhost ip6-loopback metadata.google.internal].freeze
+    BLOCKED_HOST_SUFFIXES = %w[.localhost .local .internal .localdomain .home.arpa .lan .arpa].freeze
 
     attr_reader :base_url, :project_id
 
@@ -71,6 +75,7 @@ module RedminePaymos
 
     def self.path_segment(value)
       raise ArgumentError, 'Resource ID is required' unless value.is_a?(String) && !value.strip.empty?
+      raise ArgumentError, 'Resource ID must not be a dot path segment' if %w[. ..].include?(value.strip)
 
       percent_encode(value)
     end
@@ -184,9 +189,59 @@ module RedminePaymos
       diff.zero?
     end
 
+    def self.environment_from_api_key(api_key)
+      return nil unless api_key.is_a?(String)
+
+      trimmed = api_key.strip
+      return false if trimmed.start_with?('pk_live_', 'rk_live_')
+      return true if trimmed.start_with?('pk_test_', 'rk_test_')
+
+      nil
+    end
+
+    def self.environment_from_webhook_secret(secret)
+      return nil unless secret.is_a?(String)
+
+      trimmed = secret.strip
+      return false if trimmed.start_with?('whsec_live_')
+      return true if trimmed.start_with?('whsec_test_')
+
+      nil
+    end
+
+    def self.resolve_expected_webhook_is_test(api_key: nil, webhook_secret: nil)
+      key_is_test = environment_from_api_key(api_key)
+      secret_is_test = environment_from_webhook_secret(webhook_secret)
+
+      if !key_is_test.nil? && !secret_is_test.nil? && key_is_test != secret_is_test
+        return { ok: false, expected_is_test: nil, reason: :credential_mismatch }
+      end
+
+      expected = key_is_test.nil? ? secret_is_test : key_is_test
+      { ok: true, expected_is_test: expected, reason: nil }
+    end
+
+    def self.webhook_environment_matches?(event, api_key: nil, webhook_secret: nil)
+      resolved = resolve_expected_webhook_is_test(api_key: api_key, webhook_secret: webhook_secret)
+      return false unless resolved[:ok]
+
+      expected = resolved[:expected_is_test]
+      return true if expected.nil?
+
+      return false unless event.is_a?(Hash)
+
+      data = event['data']
+      return false unless data.is_a?(Hash) && data.key?('is_test')
+
+      raw_is_test = data['is_test']
+      return false unless raw_is_test.equal?(true) || raw_is_test.equal?(false)
+
+      raw_is_test.equal?(expected)
+    end
+
     def initialize(api_key:, api_secret:, base_url: DEFAULT_BASE_URL, project_id: nil,
                    webhook_secret: nil, timeout: 30, max_retries: 2, base_delay: 0.150,
-                   transport: nil, clock: -> { Time.now.to_i },
+                   allow_loopback_http: false, transport: nil, clock: -> { Time.now.to_i },
                    sleeper: ->(seconds) { sleep(seconds) }, random: Random.new)
       if api_key.to_s.strip.empty? || api_secret.to_s.strip.empty?
         raise ConfigurationError, 'api_key and api_secret are required'
@@ -196,14 +251,27 @@ module RedminePaymos
              base_delay.is_a?(Numeric) && base_delay >= 0
         raise ConfigurationError, 'timeout, max_retries, and base_delay are invalid'
       end
+      unless allow_loopback_http.equal?(true) || allow_loopback_http.equal?(false)
+        raise ConfigurationError, 'allow_loopback_http must be a boolean'
+      end
 
-      validate_base_url(base_url)
+      clean_api_key = api_key.to_s.strip
+      clean_webhook_secret = webhook_secret.to_s.strip.empty? ? nil : webhook_secret.to_s.strip
+      env_resolution = self.class.resolve_expected_webhook_is_test(
+        api_key: clean_api_key,
+        webhook_secret: clean_webhook_secret
+      )
+      unless env_resolution[:ok]
+        raise ConfigurationError, 'webhook_secret environment prefix conflicts with api_key environment'
+      end
 
-      @api_key = api_key.to_s.strip
+      normalized_base_url = validate_base_url(base_url, allow_loopback_http: allow_loopback_http)
+
+      @api_key = clean_api_key
       @api_secret = api_secret.to_s.strip
-      @base_url = base_url.to_s.strip.delete_suffix('/')
+      @base_url = normalized_base_url
       @project_id = project_id.to_s.strip.empty? ? nil : project_id.to_s.strip
-      @webhook_secret = webhook_secret.to_s.strip.empty? ? nil : webhook_secret.to_s.strip
+      @webhook_secret = clean_webhook_secret
       @timeout = timeout
       @max_retries = max_retries
       @base_delay = base_delay
@@ -372,22 +440,93 @@ module RedminePaymos
 
     private
 
-    def validate_base_url(base_url)
-      raise ConfigurationError, 'base_url is required' if base_url.to_s.strip.empty?
+    def validate_base_url(base_url, allow_loopback_http: false)
+      raise ConfigurationError, 'base_url is required' unless base_url.is_a?(String)
 
-      origin = URI.parse(base_url.to_s.strip)
-      unless origin.absolute? && origin.host && [nil, '', '/'].include?(origin.path) &&
-             origin.query.nil? && origin.fragment.nil?
+      raw = base_url.strip
+      raise ConfigurationError, 'base_url is required' if raw.empty?
+      unless raw.ascii_only? && !raw.match?(/[\x00-\x1f\x7f\s\\?#]/)
+        raise ConfigurationError, 'base_url contains disallowed characters'
+      end
+
+      raw_match = raw.match(%r{\A(https?)://([^/?#]*)(.*)\z}i)
+      raise ConfigurationError, 'base_url must be an absolute origin without a path' if raw_match.nil?
+
+      raw_scheme = raw_match[1].downcase
+      raw_authority = raw_match[2]
+      raw_path = raw_match[3]
+
+      unless ['', '/'].include?(raw_path)
+        raise ConfigurationError, 'base_url must be an absolute origin without a path'
+      end
+      if raw_authority.empty? || raw_authority.include?('@') || raw_authority.include?('%')
+        raise ConfigurationError, 'base_url must not contain userinfo or percent-encoding in authority'
+      end
+
+      is_bracketed = raw_authority.start_with?('[')
+      auth_match = if is_bracketed
+                     raw_authority.match(/\A\[([^\[\]]+)\](?::(\d{1,5}))?\z/)
+                   else
+                     raw_authority.match(/\A([^:\[\]]+)(?::(\d{1,5}))?\z/)
+                   end
+      raise ConfigurationError, 'Invalid base_url authority' if auth_match.nil?
+
+      raw_port = auth_match[2]
+      if raw_port
+        unless raw_port.match?(/\A[1-9]\d{0,4}\z/) && raw_port.to_i.between?(1, 65_535)
+          raise ConfigurationError, 'Invalid base_url port'
+        end
+      end
+
+      origin = URI.parse(raw)
+      unless origin.is_a?(URI::HTTP) && origin.absolute? && origin.host &&
+             origin.userinfo.nil? && origin.user.nil? && origin.password.nil? &&
+             ['', '/'].include?(origin.path) && origin.query.nil? && origin.fragment.nil?
         raise ConfigurationError, 'base_url must be an absolute origin without a path'
       end
 
       normalized_host = origin.hostname.to_s.downcase
-      loopback = %w[localhost 127.0.0.1 ::1].include?(normalized_host)
-      return if origin.scheme == 'https' || (origin.scheme == 'http' && loopback)
+      raise ConfigurationError, 'Invalid base_url host' if normalized_host.empty? || normalized_host.include?('%')
 
-      raise ConfigurationError, 'base_url must use HTTPS (HTTP is allowed only for loopback tests)'
+      if raw_scheme == 'http'
+        if allow_loopback_http.equal?(true) && LOOPBACK_HOSTS.include?(normalized_host)
+          return raw.end_with?('/') ? raw[0...-1] : raw
+        end
+        raise ConfigurationError, 'base_url must use HTTPS (loopback HTTP requires allow_loopback_http: true)'
+      end
+
+      if is_bracketed || normalized_host.include?(':') || ip_literal_host?(normalized_host)
+        raise ConfigurationError, 'base_url must not target IP address literals'
+      end
+
+      if normalized_host.start_with?('.') || normalized_host.end_with?('.') || normalized_host.include?('..')
+        raise ConfigurationError, 'Invalid base_url hostname'
+      end
+
+      if BLOCKED_HOSTS.include?(normalized_host) ||
+         BLOCKED_HOST_SUFFIXES.any? { |suffix| normalized_host.end_with?(suffix) }
+        raise ConfigurationError, 'base_url must not target localhost or internal hostnames'
+      end
+
+      labels = normalized_host.split('.')
+      if labels.length < 2 ||
+         labels.any? { |label| !label.match?(/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/) } ||
+         !labels[-1].match?(/\A(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)\z/)
+        raise ConfigurationError, 'base_url must use a valid public DNS hostname'
+      end
+
+      raw.end_with?('/') ? raw[0...-1] : raw
     rescue URI::InvalidURIError => e
       raise ConfigurationError, "Invalid base_url: #{e.message}"
+    end
+
+    def ip_literal_host?(host)
+      return true if host.split('.').all? { |part| part.match?(/\A(?:0x[0-9a-f]+|[0-9]+)\z/i) }
+
+      IPAddr.new(host)
+      true
+    rescue IPAddr::InvalidAddressError, IPAddr::AddressFamilyError
+      false
     end
 
     def default_transport(method, url, headers, body, timeout)
