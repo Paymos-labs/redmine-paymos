@@ -39,14 +39,57 @@ class PaymosInvoicesController < ApplicationController
   before_action :authorize
 
   def create
+    admin = current_user_admin?
+
+    if admin
+      client_id = present_string(params[:client_id])
+      raw_fee = present_string(params[:customer_fee_percent]) || present_string(plugin_settings['customer_fee_percent'])
+      customer_fee_percent = parse_customer_fee_percent(raw_fee)
+    else
+      actor = current_actor
+      actor_id = if actor && !(actor.respond_to?(:anonymous?) && actor.anonymous?) && actor.respond_to?(:id)
+                   present_string(actor.id)
+                 end
+      if actor_id.nil? || actor_id == '0'
+        render_paymos_error(
+          status_code: 401,
+          title: problem_title_for_status(401),
+          code: 'authentication_required',
+          detail: 'Authenticated user is required to create a Paymos invoice.'
+        )
+        return
+      end
+
+      provided_client_id = present_string(params[:client_id])
+      if !provided_client_id.nil? && provided_client_id != actor_id
+        render_paymos_error(
+          status_code: 403,
+          title: problem_title_for_status(403),
+          code: 'forbidden_client_id',
+          detail: 'client_id must match the authenticated Redmine user.'
+        )
+        return
+      end
+      client_id = actor_id
+
+      unless present_string(params[:customer_fee_percent]).nil?
+        render_paymos_error(
+          status_code: 403,
+          title: problem_title_for_status(403),
+          code: 'forbidden_customer_fee_percent',
+          detail: 'Only administrators may override customer_fee_percent.'
+        )
+        return
+      end
+      customer_fee_percent = parse_customer_fee_percent(plugin_settings['customer_fee_percent'])
+    end
+
     amount = validate_amount(params[:amount])
     currency = resolve_currency(params[:currency])
-    external_order_id = resolve_external_order_id(params[:external_order_id])
+    external_order_id = resolve_external_order_id(params[:external_order_id], admin: admin)
     network = if RedminePaymos::Client::SUPPORTED_CRYPTO_ASSETS.include?(currency)
                 present_string(params[:network])&.upcase
               end
-    client_id = present_string(params[:client_id])
-    customer_fee_percent = parse_customer_fee_percent(params[:customer_fee_percent])
     products = normalize_products(params[:products])
 
     invoice = build_client.create_invoice(
@@ -140,12 +183,29 @@ class PaymosInvoicesController < ApplicationController
     value.upcase
   end
 
-  def resolve_external_order_id(raw)
-    provided = present_string(raw)
-    return provided unless provided.nil?
+  def current_actor
+    return nil unless defined?(::User) && ::User.respond_to?(:current)
 
-    identifier = @project.respond_to?(:identifier) ? @project.identifier.to_s : 'project'
-    "redmine-#{identifier}-#{Time.now.to_i}-#{SecureRandom.hex(4)}"
+    ::User.current
+  end
+
+  def current_user_admin?
+    actor = current_actor
+    !!(actor && actor.respond_to?(:admin?) && actor.admin?)
+  end
+
+  def resolve_external_order_id(raw, admin: current_user_admin?)
+    identifier = @project.respond_to?(:identifier) ? present_string(@project.identifier) || 'project' : 'project'
+    prefix = "redmine-#{identifier}-"
+    provided = present_string(raw)
+    if provided.nil?
+      return "#{prefix}#{Time.now.to_i}-#{SecureRandom.hex(4)}"[0, 128]
+    end
+
+    return provided if admin
+
+    scoped = provided.start_with?(prefix) ? provided : "#{prefix}#{provided}"
+    scoped[0, 128].rstrip
   end
 
   def parse_customer_fee_percent(raw)

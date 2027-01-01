@@ -460,22 +460,24 @@ class PaymosClientTest < Minitest::Test
       { 'invoice_id' => 'inv_ctrl_net', 'payment_url' => 'https://pay.paymos.io/i/inv_ctrl_net' }
     end
 
-    fiat_ctrl = PaymosInvoicesController.new
-    fiat_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
-    fiat_ctrl.params = { amount: '10.00', currency: 'USD', network: 'TRC20', external_order_id: 'ctrl-fiat' }
-    fiat_ctrl.format_mode = :json
-    fiat_ctrl.define_singleton_method(:build_client) { fake_client }
-    fiat_ctrl.create
-    assert_nil controller_calls[0][:network]
+    with_current_user(StubUser.new(42, false, false)) do
+      fiat_ctrl = PaymosInvoicesController.new
+      fiat_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+      fiat_ctrl.params = { amount: '10.00', currency: 'USD', network: 'TRC20', external_order_id: 'ctrl-fiat' }
+      fiat_ctrl.format_mode = :json
+      fiat_ctrl.define_singleton_method(:build_client) { fake_client }
+      fiat_ctrl.create
+      assert_nil controller_calls[0][:network]
 
-    crypto_ctrl = PaymosInvoicesController.new
-    crypto_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
-    crypto_ctrl.params = { amount: '10.00', currency: 'usdt', network: 'trc20', external_order_id: 'ctrl-crypto' }
-    crypto_ctrl.format_mode = :json
-    crypto_ctrl.define_singleton_method(:build_client) { fake_client }
-    crypto_ctrl.create
-    assert_equal 'USDT', controller_calls[1][:currency]
-    assert_equal 'TRC20', controller_calls[1][:network]
+      crypto_ctrl = PaymosInvoicesController.new
+      crypto_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+      crypto_ctrl.params = { amount: '10.00', currency: 'usdt', network: 'trc20', external_order_id: 'ctrl-crypto' }
+      crypto_ctrl.format_mode = :json
+      crypto_ctrl.define_singleton_method(:build_client) { fake_client }
+      crypto_ctrl.create
+      assert_equal 'USDT', controller_calls[1][:currency]
+      assert_equal 'TRC20', controller_calls[1][:network]
+    end
   end
 
   def test_default_transport_passes_unbracketed_ipv6_hostname_to_net_http_start
@@ -793,41 +795,43 @@ class PaymosClientTest < Minitest::Test
       }
     end
 
-    html_ctrl = PaymosInvoicesController.new
-    html_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
-    html_ctrl.params = { amount: '25.00', currency: 'usd' }
-    html_ctrl.format_mode = :html
-    html_ctrl.define_singleton_method(:build_client) { fake_client }
-    html_ctrl.create
-    assert_equal 'https://pay.paymos.io/i/inv_ctrl_1', html_ctrl.redirected[:url]
-    assert_equal true, html_ctrl.redirected[:opts][:allow_other_host]
+    with_current_user(StubUser.new(42, false, false)) do
+      html_ctrl = PaymosInvoicesController.new
+      html_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+      html_ctrl.params = { amount: '25.00', currency: 'usd' }
+      html_ctrl.format_mode = :html
+      html_ctrl.define_singleton_method(:build_client) { fake_client }
+      html_ctrl.create
+      assert_equal 'https://pay.paymos.io/i/inv_ctrl_1', html_ctrl.redirected[:url]
+      assert_equal true, html_ctrl.redirected[:opts][:allow_other_host]
 
-    json_ctrl = PaymosInvoicesController.new
-    json_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
-    json_ctrl.params = { amount: '25.00', external_order_id: 'rm-101' }
-    json_ctrl.format_mode = :json
-    json_ctrl.define_singleton_method(:build_client) { fake_client }
-    json_ctrl.create
-    assert_equal :created, json_ctrl.rendered[:status]
-    assert_equal 'inv_ctrl_1', json_ctrl.rendered[:json]['invoice_id']
+      json_ctrl = PaymosInvoicesController.new
+      json_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+      json_ctrl.params = { amount: '25.00', external_order_id: 'rm-101' }
+      json_ctrl.format_mode = :json
+      json_ctrl.define_singleton_method(:build_client) { fake_client }
+      json_ctrl.create
+      assert_equal :created, json_ctrl.rendered[:status]
+      assert_equal 'inv_ctrl_1', json_ctrl.rendered[:json]['invoice_id']
 
-    bad_amount_ctrl = PaymosInvoicesController.new
-    bad_amount_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
-    bad_amount_ctrl.params = { amount: '0.00' }
-    bad_amount_ctrl.format_mode = :json
-    bad_amount_ctrl.create
-    assert_problem_response(
-      bad_amount_ctrl,
-      expected_status: 422,
-      expected_title: 'Unprocessable Entity',
-      expected_code: 'invalid_invoice_request'
-    )
+      bad_amount_ctrl = PaymosInvoicesController.new
+      bad_amount_ctrl.instance_variable_set(:@project, Struct.new(:identifier).new('billing'))
+      bad_amount_ctrl.params = { amount: '0.00' }
+      bad_amount_ctrl.format_mode = :json
+      bad_amount_ctrl.create
+      assert_problem_response(
+        bad_amount_ctrl,
+        expected_status: 422,
+        expected_title: 'Unprocessable Entity',
+        expected_code: 'invalid_invoice_request'
+      )
 
-    # Ensure ApplicationController#render_error(arg) is NOT shadowed by PaymosInvoicesController
-    assert_equal ApplicationController, PaymosInvoicesController.instance_method(:render_error).owner
-    core_arg = { status: 403, message: :notice_not_authorized }
-    bad_amount_ctrl.render_error(core_arg)
-    assert_equal core_arg, bad_amount_ctrl.core_render_error_arg
+      # Ensure ApplicationController#render_error(arg) is NOT shadowed by PaymosInvoicesController
+      assert_equal ApplicationController, PaymosInvoicesController.instance_method(:render_error).owner
+      core_arg = { status: 403, message: :notice_not_authorized }
+      bad_amount_ctrl.render_error(core_arg)
+      assert_equal core_arg, bad_amount_ctrl.core_render_error_arg
+    end
   end
 
   def test_webhook_controller_rfc9457_problem_details_and_zero_leakage
@@ -984,118 +988,120 @@ class PaymosClientTest < Minitest::Test
 
     project = Struct.new(:identifier).new('billing')
 
-    # 1. ArgumentError (client-side validation) -> 422 invalid_invoice_request without leaking e.message
-    arg_client = Object.new
-    arg_client.define_singleton_method(:create_invoice) do |**_kwargs|
-      raise ArgumentError, 'LEAK_ARG_SECRET_11 internal stack detail'
-    end
-    arg_ctrl = PaymosInvoicesController.new
-    arg_ctrl.instance_variable_set(:@project, project)
-    arg_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-arg' }
-    arg_ctrl.format_mode = :json
-    arg_ctrl.define_singleton_method(:build_client) { arg_client }
-    arg_ctrl.create
-    assert_problem_response(
-      arg_ctrl,
-      expected_status: 422,
-      expected_title: 'Unprocessable Entity',
-      expected_code: 'invalid_invoice_request',
-      forbidden_substrings: ['LEAK_ARG_SECRET_11', 'internal stack detail']
-    )
-
-    # 2. ConfigurationError -> 500 paymos_not_configured without leaking e.message
-    cfg_ctrl = PaymosInvoicesController.new
-    cfg_ctrl.instance_variable_set(:@project, project)
-    cfg_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-cfg' }
-    cfg_ctrl.format_mode = :json
-    cfg_ctrl.define_singleton_method(:build_client) do
-      raise RedminePaymos::ConfigurationError, 'LEAK_CFG_sk_live_secret_22'
-    end
-    cfg_ctrl.create
-    assert_problem_response(
-      cfg_ctrl,
-      expected_status: 500,
-      expected_title: 'Internal Server Error',
-      expected_code: 'paymos_not_configured',
-      forbidden_substrings: ['LEAK_CFG_sk_live_secret_22', 'api_secret']
-    )
-
-    # 3. Upstream 409 ApiError -> 409 upstream_conflict without leaking raw upstream detail/body
-    api_409_client = Object.new
-    api_409_client.define_singleton_method(:create_invoice) do |**_kwargs|
-      raise RedminePaymos.api_error(
-        409,
-        JSON.generate({
-          'type' => 'about:blank',
-          'title' => 'Conflict',
-          'status' => 409,
-          'detail' => 'LEAK_UPSTREAM_409_SECRET',
-          'code' => 'conflict'
-        })
+    with_current_user(StubUser.new(42, false, false)) do
+      # 1. ArgumentError (client-side validation) -> 422 invalid_invoice_request without leaking e.message
+      arg_client = Object.new
+      arg_client.define_singleton_method(:create_invoice) do |**_kwargs|
+        raise ArgumentError, 'LEAK_ARG_SECRET_11 internal stack detail'
+      end
+      arg_ctrl = PaymosInvoicesController.new
+      arg_ctrl.instance_variable_set(:@project, project)
+      arg_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-arg' }
+      arg_ctrl.format_mode = :json
+      arg_ctrl.define_singleton_method(:build_client) { arg_client }
+      arg_ctrl.create
+      assert_problem_response(
+        arg_ctrl,
+        expected_status: 422,
+        expected_title: 'Unprocessable Entity',
+        expected_code: 'invalid_invoice_request',
+        forbidden_substrings: ['LEAK_ARG_SECRET_11', 'internal stack detail']
       )
-    end
-    api_409_ctrl = PaymosInvoicesController.new
-    api_409_ctrl.instance_variable_set(:@project, project)
-    api_409_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-409' }
-    api_409_ctrl.format_mode = :json
-    api_409_ctrl.define_singleton_method(:build_client) { api_409_client }
-    api_409_ctrl.create
-    assert_problem_response(
-      api_409_ctrl,
-      expected_status: 409,
-      expected_title: 'Conflict',
-      expected_code: 'upstream_conflict',
-      forbidden_substrings: ['LEAK_UPSTREAM_409_SECRET']
-    )
 
-    # 4. Upstream 503 HTML ApiError -> 502 upstream_error without leaking raw HTML/stacktrace
-    api_503_client = Object.new
-    api_503_client.define_singleton_method(:create_invoice) do |**_kwargs|
-      raise RedminePaymos.api_error(503, '<html>LEAK_HTML_STACKTRACE_503</html>')
-    end
-    api_503_ctrl = PaymosInvoicesController.new
-    api_503_ctrl.instance_variable_set(:@project, project)
-    api_503_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-503' }
-    api_503_ctrl.format_mode = :json
-    api_503_ctrl.define_singleton_method(:build_client) { api_503_client }
-    api_503_ctrl.create
-    assert_problem_response(
-      api_503_ctrl,
-      expected_status: 502,
-      expected_title: 'Bad Gateway',
-      expected_code: 'upstream_error',
-      forbidden_substrings: ['LEAK_HTML_STACKTRACE_503', '<html>']
-    )
+      # 2. ConfigurationError -> 500 paymos_not_configured without leaking e.message
+      cfg_ctrl = PaymosInvoicesController.new
+      cfg_ctrl.instance_variable_set(:@project, project)
+      cfg_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-cfg' }
+      cfg_ctrl.format_mode = :json
+      cfg_ctrl.define_singleton_method(:build_client) do
+        raise RedminePaymos::ConfigurationError, 'LEAK_CFG_sk_live_secret_22'
+      end
+      cfg_ctrl.create
+      assert_problem_response(
+        cfg_ctrl,
+        expected_status: 500,
+        expected_title: 'Internal Server Error',
+        expected_code: 'paymos_not_configured',
+        forbidden_substrings: ['LEAK_CFG_sk_live_secret_22', 'api_secret']
+      )
 
-    # 5. Transport/network RedminePaymos::Error -> 502 upstream_error without leaking socket message
-    net_client = Object.new
-    net_client.define_singleton_method(:create_invoice) do |**_kwargs|
-      raise RedminePaymos::Error, 'Paymos request failed: getaddrinfo LEAK_INTERNAL_HOST_99'
-    end
-    net_ctrl = PaymosInvoicesController.new
-    net_ctrl.instance_variable_set(:@project, project)
-    net_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-net' }
-    net_ctrl.format_mode = :json
-    net_ctrl.define_singleton_method(:build_client) { net_client }
-    net_ctrl.create
-    assert_problem_response(
-      net_ctrl,
-      expected_status: 502,
-      expected_title: 'Bad Gateway',
-      expected_code: 'upstream_error',
-      forbidden_substrings: ['LEAK_INTERNAL_HOST_99', 'getaddrinfo']
-    )
+      # 3. Upstream 409 ApiError -> 409 upstream_conflict without leaking raw upstream detail/body
+      api_409_client = Object.new
+      api_409_client.define_singleton_method(:create_invoice) do |**_kwargs|
+        raise RedminePaymos.api_error(
+          409,
+          JSON.generate({
+            'type' => 'about:blank',
+            'title' => 'Conflict',
+            'status' => 409,
+            'detail' => 'LEAK_UPSTREAM_409_SECRET',
+            'code' => 'conflict'
+          })
+        )
+      end
+      api_409_ctrl = PaymosInvoicesController.new
+      api_409_ctrl.instance_variable_set(:@project, project)
+      api_409_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-409' }
+      api_409_ctrl.format_mode = :json
+      api_409_ctrl.define_singleton_method(:build_client) { api_409_client }
+      api_409_ctrl.create
+      assert_problem_response(
+        api_409_ctrl,
+        expected_status: 409,
+        expected_title: 'Conflict',
+        expected_code: 'upstream_conflict',
+        forbidden_substrings: ['LEAK_UPSTREAM_409_SECRET']
+      )
 
-    # 6. HTML format on transport error -> safe redirect flash without leaking internal exception
-    html_err_ctrl = PaymosInvoicesController.new
-    html_err_ctrl.instance_variable_set(:@project, project)
-    html_err_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-html-net' }
-    html_err_ctrl.format_mode = :html
-    html_err_ctrl.define_singleton_method(:build_client) { net_client }
-    html_err_ctrl.create
-    assert_equal '/projects/billing', html_err_ctrl.redirected[:url]
-    refute_includes html_err_ctrl.flash[:error].to_s, 'LEAK_INTERNAL_HOST_99'
-    refute_includes html_err_ctrl.flash[:error].to_s, 'getaddrinfo'
+      # 4. Upstream 503 HTML ApiError -> 502 upstream_error without leaking raw HTML/stacktrace
+      api_503_client = Object.new
+      api_503_client.define_singleton_method(:create_invoice) do |**_kwargs|
+        raise RedminePaymos.api_error(503, '<html>LEAK_HTML_STACKTRACE_503</html>')
+      end
+      api_503_ctrl = PaymosInvoicesController.new
+      api_503_ctrl.instance_variable_set(:@project, project)
+      api_503_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-503' }
+      api_503_ctrl.format_mode = :json
+      api_503_ctrl.define_singleton_method(:build_client) { api_503_client }
+      api_503_ctrl.create
+      assert_problem_response(
+        api_503_ctrl,
+        expected_status: 502,
+        expected_title: 'Bad Gateway',
+        expected_code: 'upstream_error',
+        forbidden_substrings: ['LEAK_HTML_STACKTRACE_503', '<html>']
+      )
+
+      # 5. Transport/network RedminePaymos::Error -> 502 upstream_error without leaking socket message
+      net_client = Object.new
+      net_client.define_singleton_method(:create_invoice) do |**_kwargs|
+        raise RedminePaymos::Error, 'Paymos request failed: getaddrinfo LEAK_INTERNAL_HOST_99'
+      end
+      net_ctrl = PaymosInvoicesController.new
+      net_ctrl.instance_variable_set(:@project, project)
+      net_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-net' }
+      net_ctrl.format_mode = :json
+      net_ctrl.define_singleton_method(:build_client) { net_client }
+      net_ctrl.create
+      assert_problem_response(
+        net_ctrl,
+        expected_status: 502,
+        expected_title: 'Bad Gateway',
+        expected_code: 'upstream_error',
+        forbidden_substrings: ['LEAK_INTERNAL_HOST_99', 'getaddrinfo']
+      )
+
+      # 6. HTML format on transport error -> safe redirect flash without leaking internal exception
+      html_err_ctrl = PaymosInvoicesController.new
+      html_err_ctrl.instance_variable_set(:@project, project)
+      html_err_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-html-net' }
+      html_err_ctrl.format_mode = :html
+      html_err_ctrl.define_singleton_method(:build_client) { net_client }
+      html_err_ctrl.create
+      assert_equal '/projects/billing', html_err_ctrl.redirected[:url]
+      refute_includes html_err_ctrl.flash[:error].to_s, 'LEAK_INTERNAL_HOST_99'
+      refute_includes html_err_ctrl.flash[:error].to_s, 'getaddrinfo'
+    end
   end
 
   def test_rejects_dot_segment_resource_ids_before_http
@@ -1124,56 +1130,223 @@ class PaymosClientTest < Minitest::Test
 
     project = Struct.new(:identifier).new('billing')
 
-    [
-      'https://checkout.paymos.io/invoice/inv_1',
-      'https://pay.paymos.io/i/inv_1',
-      'https://pay.paymos.io/i/inv_1?lang=en',
-      'https://pay.paymos.io:443/i/inv_1'
-    ].each do |allowed_url|
-      fake_client = Object.new
-      fake_client.define_singleton_method(:create_invoice) do |**_kwargs|
-        { 'invoice_id' => 'inv_ok', 'payment_url' => allowed_url }
+    with_current_user(StubUser.new(42, false, false)) do
+      [
+        'https://checkout.paymos.io/invoice/inv_1',
+        'https://pay.paymos.io/i/inv_1',
+        'https://pay.paymos.io/i/inv_1?lang=en',
+        'https://pay.paymos.io:443/i/inv_1'
+      ].each do |allowed_url|
+        fake_client = Object.new
+        fake_client.define_singleton_method(:create_invoice) do |**_kwargs|
+          { 'invoice_id' => 'inv_ok', 'payment_url' => allowed_url }
+        end
+
+        ctrl = PaymosInvoicesController.new
+        ctrl.instance_variable_set(:@project, project)
+        ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-ok' }
+        ctrl.format_mode = :html
+        ctrl.define_singleton_method(:build_client) { fake_client }
+        ctrl.create
+        assert_equal allowed_url, ctrl.redirected[:url], "expected #{allowed_url} to be allowed"
+        assert_equal true, ctrl.redirected[:opts][:allow_other_host]
       end
 
-      ctrl = PaymosInvoicesController.new
-      ctrl.instance_variable_set(:@project, project)
-      ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-ok' }
-      ctrl.format_mode = :html
-      ctrl.define_singleton_method(:build_client) { fake_client }
-      ctrl.create
-      assert_equal allowed_url, ctrl.redirected[:url], "expected #{allowed_url} to be allowed"
-      assert_equal true, ctrl.redirected[:opts][:allow_other_host]
+      [
+        'https://evil.example/pay',
+        'https://evil.paymos.io/i/inv_1',
+        'https://pay.paymos.io.evil.com/i/inv_1',
+        'https://pay.paymos.io./i/inv_1',
+        'https://pay.paymos.io:8443/i/inv_1',
+        'https://pay.paymos.io:0443/i/inv_1',
+        'https://user:pass@pay.paymos.io/i/inv_1',
+        'https://pay.paymos.io@evil.example/i/inv_1',
+        'http://pay.paymos.io/i/inv_1',
+        'javascript:alert(1)',
+        "https://pay.paymos.io/i/inv_1\r\n",
+        'https://pay.paymos.io\\evil.example/i/inv_1',
+        ' https://pay.paymos.io/i/inv_1'
+      ].each do |bad_url|
+        fake_client = Object.new
+        fake_client.define_singleton_method(:create_invoice) do |**_kwargs|
+          { 'invoice_id' => 'inv_bad', 'payment_url' => bad_url }
+        end
+
+        ctrl = PaymosInvoicesController.new
+        ctrl.instance_variable_set(:@project, project)
+        ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-bad' }
+        ctrl.format_mode = :html
+        ctrl.define_singleton_method(:build_client) { fake_client }
+        ctrl.create
+        assert_equal '/projects/billing', ctrl.redirected[:url], "expected #{bad_url.inspect} to be rejected"
+        refute_empty ctrl.flash[:error].to_s
+      end
+    end
+  end
+
+  def test_invoice_controller_auth_ownership_and_parameter_locks
+    ensure_controllers_loaded!
+
+    project = Struct.new(:identifier).new('billing')
+    prev_settings = Setting.plugin_redmine_paymos
+    Setting.plugin_redmine_paymos = {
+      'api_key' => 'pk_test_key',
+      'api_secret' => 'sk_test_secret',
+      'project_id' => 'prj_1',
+      'default_currency' => 'USD',
+      'customer_fee_percent' => '12'
+    }
+
+    calls = []
+    fake_client = Object.new
+    fake_client.define_singleton_method(:create_invoice) do |**kwargs|
+      calls << kwargs
+      { 'invoice_id' => 'inv_sec_1', 'status' => 'awaiting_client', 'payment_url' => 'https://pay.paymos.io/i/inv_sec_1' }
     end
 
+    # 1. Missing, anonymous, blank-id, or zero-id User.current -> 401 authentication_required
     [
-      'https://evil.example/pay',
-      'https://evil.paymos.io/i/inv_1',
-      'https://pay.paymos.io.evil.com/i/inv_1',
-      'https://pay.paymos.io./i/inv_1',
-      'https://pay.paymos.io:8443/i/inv_1',
-      'https://pay.paymos.io:0443/i/inv_1',
-      'https://user:pass@pay.paymos.io/i/inv_1',
-      'https://pay.paymos.io@evil.example/i/inv_1',
-      'http://pay.paymos.io/i/inv_1',
-      'javascript:alert(1)',
-      "https://pay.paymos.io/i/inv_1\r\n",
-      'https://pay.paymos.io\\evil.example/i/inv_1',
-      ' https://pay.paymos.io/i/inv_1'
-    ].each do |bad_url|
-      fake_client = Object.new
-      fake_client.define_singleton_method(:create_invoice) do |**_kwargs|
-        { 'invoice_id' => 'inv_bad', 'payment_url' => bad_url }
+      nil,
+      StubUser.new(nil, false, true),
+      StubUser.new(0, false, true),
+      StubUser.new(nil, false, false),
+      StubUser.new('   ', false, false),
+      StubUser.new(0, false, false)
+    ].each do |unauth_actor|
+      with_current_user(unauth_actor) do
+        ctrl = PaymosInvoicesController.new
+        ctrl.instance_variable_set(:@project, project)
+        ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-anon' }
+        ctrl.format_mode = :json
+        ctrl.define_singleton_method(:build_client) { fake_client }
+        ctrl.create
+        assert_problem_response(
+          ctrl,
+          expected_status: 401,
+          expected_title: 'Unauthorized',
+          expected_code: 'authentication_required'
+        )
+      end
+    end
+
+    # 2. Missing ::User constant must fail closed with 401 (never NameError)
+    saved_user_const = Object.send(:remove_const, :User)
+    begin
+      no_user_ctrl = PaymosInvoicesController.new
+      no_user_ctrl.instance_variable_set(:@project, project)
+      no_user_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-no-const' }
+      no_user_ctrl.format_mode = :json
+      no_user_ctrl.define_singleton_method(:build_client) { fake_client }
+      no_user_ctrl.create
+      assert_problem_response(
+        no_user_ctrl,
+        expected_status: 401,
+        expected_title: 'Unauthorized',
+        expected_code: 'authentication_required'
+      )
+    ensure
+      Object.const_set(:User, saved_user_const)
+    end
+
+    # 3. Non-admin spoofing client_id -> 403 forbidden_client_id
+    with_current_user(StubUser.new(42, false, false)) do
+      spoof_client_ctrl = PaymosInvoicesController.new
+      spoof_client_ctrl.instance_variable_set(:@project, project)
+      spoof_client_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-1', client_id: '99' }
+      spoof_client_ctrl.format_mode = :json
+      spoof_client_ctrl.define_singleton_method(:build_client) { fake_client }
+      spoof_client_ctrl.create
+      assert_problem_response(
+        spoof_client_ctrl,
+        expected_status: 403,
+        expected_title: 'Forbidden',
+        expected_code: 'forbidden_client_id'
+      )
+
+      # 4. Non-admin supplying customer_fee_percent (even 0) -> 403 forbidden_customer_fee_percent
+      [0, '0', '5'].each do |fee_override|
+        spoof_fee_ctrl = PaymosInvoicesController.new
+        spoof_fee_ctrl.instance_variable_set(:@project, project)
+        spoof_fee_ctrl.params = {
+          amount: '25.00',
+          currency: 'USD',
+          external_order_id: 'ord-fee',
+          customer_fee_percent: fee_override
+        }
+        spoof_fee_ctrl.format_mode = :json
+        spoof_fee_ctrl.define_singleton_method(:build_client) { fake_client }
+        spoof_fee_ctrl.create
+        assert_problem_response(
+          spoof_fee_ctrl,
+          expected_status: 403,
+          expected_title: 'Forbidden',
+          expected_code: 'forbidden_customer_fee_percent'
+        )
       end
 
-      ctrl = PaymosInvoicesController.new
-      ctrl.instance_variable_set(:@project, project)
-      ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'ord-bad' }
-      ctrl.format_mode = :html
-      ctrl.define_singleton_method(:build_client) { fake_client }
-      ctrl.create
-      assert_equal '/projects/billing', ctrl.redirected[:url], "expected #{bad_url.inspect} to be rejected"
-      refute_empty ctrl.flash[:error].to_s
+      assert_empty calls, 'rejected requests must not invoke Paymos client'
+
+      # 5. Non-admin valid request binds client_id, uses plugin_settings customer_fee_percent, and scopes external_order_id
+      ok_ctrl = PaymosInvoicesController.new
+      ok_ctrl.instance_variable_set(:@project, project)
+      ok_ctrl.params = { amount: '25.00', currency: 'USD', external_order_id: 'rm-101' }
+      ok_ctrl.format_mode = :json
+      ok_ctrl.define_singleton_method(:build_client) { fake_client }
+      ok_ctrl.create
+      assert_equal :created, ok_ctrl.rendered[:status]
+      assert_equal '42', calls[0][:client_id]
+      assert_equal 12, calls[0][:customer_fee_percent]
+      assert_equal 'redmine-billing-rm-101', calls[0][:external_order_id]
+
+      # 6. Non-admin matching client_id and already-prefixed external_order_id (no double prefix)
+      prefixed_ctrl = PaymosInvoicesController.new
+      prefixed_ctrl.instance_variable_set(:@project, project)
+      prefixed_ctrl.params = {
+        amount: '15.00',
+        currency: 'USD',
+        client_id: '42',
+        external_order_id: 'redmine-billing-already'
+      }
+      prefixed_ctrl.format_mode = :json
+      prefixed_ctrl.define_singleton_method(:build_client) { fake_client }
+      prefixed_ctrl.create
+      assert_equal :created, prefixed_ctrl.rendered[:status]
+      assert_equal '42', calls[1][:client_id]
+      assert_equal 'redmine-billing-already', calls[1][:external_order_id]
+
+      # 7. Long external_order_id is project-prefixed and clamped to 128 chars
+      long_ctrl = PaymosInvoicesController.new
+      long_ctrl.instance_variable_set(:@project, project)
+      long_ctrl.params = { amount: '15.00', currency: 'USD', external_order_id: 'x' * 130 }
+      long_ctrl.format_mode = :json
+      long_ctrl.define_singleton_method(:build_client) { fake_client }
+      long_ctrl.create
+      assert_equal :created, long_ctrl.rendered[:status]
+      assert calls[2][:external_order_id].start_with?('redmine-billing-')
+      assert_equal 128, calls[2][:external_order_id].length
     end
+
+    # 8. Admin retains full override capability
+    with_current_user(StubUser.new(1, true, false)) do
+      admin_ctrl = PaymosInvoicesController.new
+      admin_ctrl.instance_variable_set(:@project, project)
+      admin_ctrl.params = {
+        amount: '50.00',
+        currency: 'USD',
+        client_id: 'external-cust-7',
+        customer_fee_percent: '25',
+        external_order_id: 'admin-custom-order'
+      }
+      admin_ctrl.format_mode = :json
+      admin_ctrl.define_singleton_method(:build_client) { fake_client }
+      admin_ctrl.create
+      assert_equal :created, admin_ctrl.rendered[:status]
+      assert_equal 'external-cust-7', calls[3][:client_id]
+      assert_equal 25, calls[3][:customer_fee_percent]
+      assert_equal 'admin-custom-order', calls[3][:external_order_id]
+    end
+  ensure
+    Setting.plugin_redmine_paymos = prev_settings if defined?(::Setting)
   end
 
   def test_webhook_environment_parity_and_client_prefix_guard
@@ -1319,10 +1492,32 @@ class PaymosClientTest < Minitest::Test
     assert_equal 1, Redmine::Hook.calls.length
   end
 
+  def teardown
+    ::User.current = nil if defined?(::User) && ::User.respond_to?(:current=)
+    super
+  end
+
   private
 
   StubRequest = Struct.new(:raw_post, :headers)
   StubResponse = Struct.new(:headers)
+  StubUser = Struct.new(:id, :admin, :anonymous) do
+    def admin?
+      !!admin
+    end
+
+    def anonymous?
+      !!anonymous
+    end
+  end
+
+  def with_current_user(user)
+    prev = ::User.current
+    ::User.current = user
+    yield
+  ensure
+    ::User.current = prev
+  end
 
   def assert_problem_response(ctrl, expected_status:, expected_title:, expected_code:, expected_detail: nil, forbidden_substrings: [])
     rendered = ctrl.rendered
@@ -1417,6 +1612,14 @@ class PaymosClientTest < Minitest::Test
       Object.const_set(:Setting, Class.new do
         class << self
           attr_accessor :plugin_redmine_paymos
+        end
+      end)
+    end
+
+    unless defined?(::User)
+      Object.const_set(:User, Class.new do
+        class << self
+          attr_accessor :current
         end
       end)
     end
